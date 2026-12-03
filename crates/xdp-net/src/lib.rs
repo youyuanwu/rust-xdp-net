@@ -4,6 +4,8 @@
 //! not interfaces carrying the host's network connection.
 
 mod device;
+pub mod runtime;
+pub mod tcp;
 
 pub use device::XdpDevice;
 

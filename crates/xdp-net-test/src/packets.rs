@@ -1,41 +1,18 @@
-mod packet;
-
 use std::{
-    env,
-    process::ExitCode,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use super::packet::{self, Pattern, Verifier};
 use anyhow::{Context, Result, ensure};
-use packet::{Pattern, Verifier};
 use xdp_net::{MAX_PACKET_SIZE, POOL_SIZE, PacketSocket, RING_SIZE};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const STRESS_PACKETS: usize = 10_000;
 const WINDOW: usize = RING_SIZE / 2;
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("FAIL: {error:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run() -> Result<()> {
-    let mut args: Vec<_> = env::args().skip(1).collect();
-    let stress = args.first().is_some_and(|arg| arg == "--stress");
-    if stress {
-        args.remove(0);
-    }
-    ensure!(
-        args.len() == 2,
-        "usage: xdp-smoke [--stress] <tx-interface> <rx-interface>; use scripts/test_xdp.py for isolated setup"
-    );
-    let (left_name, right_name) = (&args[0], &args[1]);
+/// Verify raw AF_XDP I/O directly on a dedicated veth pair.
+pub fn run(left_name: &str, right_name: &str, stress: bool) -> Result<()> {
     ensure!(left_name != right_name, "TX and RX interfaces must differ");
 
     let mut left = PacketSocket::open(left_name)?;
