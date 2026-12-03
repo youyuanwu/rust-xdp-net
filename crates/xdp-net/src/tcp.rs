@@ -164,6 +164,9 @@ impl Drop for TcpListener {
 
 /// A single-owner, thread-local stream implementing futures-io traits.
 ///
+/// For Tokio I/O, wrap the stream with `tokio_util::compat::FuturesAsyncReadCompatExt::compat`.
+/// It remains thread-local; use `LocalSet`/`spawn_local`, not `tokio::spawn`.
+///
 /// Dropping a stream starts a bounded graceful close. Dropping a pending
 /// connect aborts its socket. `poll_close` closes only the write half, allowing
 /// reads until the peer sends EOF. No operation holds a borrow across an await.

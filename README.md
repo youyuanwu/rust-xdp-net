@@ -2,15 +2,16 @@
 
 Linux AF_XDP packet I/O and thread-local async TCP using
 [xsk-rs](https://github.com/DouglasGray/xsk-rs), libxdp, and smoltcp.
-Tokio LocalSet interoperability is verified; HTTP/framework integration is
-not implemented yet. See the [design](docs/Design.md) for the architecture.
+Tokio LocalSet and hyper HTTP/1.1 interoperability are verified; axum,
+HTTP/2, and tonic integration remain future work.
+See the [design](docs/Design.md) for the architecture.
 
 ## Workspace
 
 | Crate | Purpose |
 | --- | --- |
-| `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP |
-| `xdp-net-test` | Test-support library plus raw, synchronous TCP, and Tokio LocalSet integration tests |
+| `xdp-net` | Owned packet pools, smoltcp device, reactor, futures-io async TCP |
+| `xdp-net-test` | Test-support library plus raw, TCP, and HTTP/1.1 integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
 Integration tests run Rust code in-process with typed readiness/shutdown
@@ -107,7 +108,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 28 cases are defined in
+All 30 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -162,6 +163,22 @@ plus:
 - TCP progress during unrelated ingress, with a Tokio heartbeat that must
   progress without any observed scheduling gap reaching 500 ms.
 
+### HTTP/1.1: 2 cases
+
+A hyper server runs on the same LocalSet as the reactor. The independent
+Linux client uses standard-library TCP sockets and checks HTTP framing,
+status, and exact response bodies:
+
+- Multiple requests on one keep-alive connection, including an empty body
+  and a 1 MiB request/response through 4 KiB TCP buffers.
+- A paused client reader with captured zero-window flow control, then exact
+  recovery. The final request half-closes the client's write side before
+  reading the response and verifies the server's closing EOF.
+- Eight concurrent clients, each receiving its exact 64 KiB response.
+
+These cases retain the async heartbeat, zero remaining sockets, and final
+frame-ownership checks. They do not establish HTTP/2, axum, or tonic support.
+
 The [Rust capture helper](crates/xdp-net-test/src/capture.rs) checks
 Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
 and retransmission evidence. Capture errors or dropped capture packets fail
@@ -215,8 +232,28 @@ Use `TcpListener`/`TcpStream` on one thread. In Tokio, use a current-thread
 runtime with `LocalSet` and `spawn_local`, not `spawn`.
 `TcpListener::bind(&handle, port, backlog, options)` creates a bounded backlog;
 `accept().await` transfers a connection. `TcpStream::connect()` selects an
-unused ephemeral port. Streams implement futures-io traits; explicit Tokio
-I/O/hyper/axum/tonic adapters remain future work.
+unused ephemeral port. Streams implement futures-io traits. For Tokio I/O,
+add `tokio-util` with `features = ["compat"]` in the application and adapt
+the stream with `FuturesAsyncReadCompatExt::compat()`. The wrapper implements
+Tokio read/write traits without changing thread-local ownership.
+Tokio `shutdown()` delegates to futures-io `close()`, preserving write-half-close
+semantics.
+
+For hyper HTTP/1.1, wrap the adapted stream in `hyper_util::rt::TokioIo`:
+
+```rust
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+let io = hyper_util::rt::TokioIo::new(stream.compat());
+```
+
+Pass it to `hyper::server::conn::http1::Builder::serve_connection`. Drive the
+connection with `spawn_local` while the reactor runs on the same LocalSet;
+HTTP/1.1 does not require a separate hyper executor adapter. If clients
+may send FIN before reading their response, enable the builder's
+`half_close(true)`. Hyper dependencies belong to the application, not
+`xdp-net`, as does `tokio-util`. Axum, HTTP/2, and tonic integrations remain
+future work.
 
 Writes preserve partial-I/O semantics. `flush()` waits for acknowledgment;
 `close()` flushes then issues write-half FIN while retaining the readable
