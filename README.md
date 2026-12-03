@@ -1,20 +1,32 @@
 # rust-xdp-net
 
-A Cargo workspace containing `xdp-net`, a bounded Linux AF_XDP packet I/O
-library, `xdp-smoke`, its packet verification harness, and `tcp-smoke`, a
-synchronous smoltcp TCP/IP interoperability diagnostic. They use
-[xsk-rs](https://github.com/DouglasGray/xsk-rs) and libxdp's default XDP redirect
-program. Async sockets and framework integration are not implemented yet.
+Linux AF_XDP packet I/O and thread-local async TCP using
+[xsk-rs](https://github.com/DouglasGray/xsk-rs), libxdp, and smoltcp.
+Tokio LocalSet interoperability is verified; HTTP/framework integration is
+not implemented yet. See the [design](docs/Design.md) for the architecture.
 
-See the [networking design](docs/Design.md) for the architecture and verification
-milestones toward userspace TCP and async framework support.
+## Workspace
+
+| Crate | Purpose |
+| --- | --- |
+| `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP |
+| `xdp-net-test` | Test-support library plus raw, synchronous TCP, and Tokio LocalSet integration tests |
+| `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
+
+Integration tests run Rust code in-process with typed readiness/shutdown
+channels and reports. Packet, synchronous TCP, and async TCP helpers are
+modules in the `xdp-net-test` library under `src/`, imported by the integration
+tests under `tests/`, not separate crates or CLI binaries. They call
+`xdp-net` directly and do not require Python or stdin/stdout control plumbing.
 
 ## Prerequisites
 
-- A Rust toolchain supporting edition 2024, including rustfmt and Clippy.
 - Linux with BPF, AF_XDP, veth, and network namespace support.
-- `sudo`, `ip`/`tc` (iproute2), and `timeout` (coreutils).
-- Python 3.12+ (standard library only); TCP interoperability tests also need `ethtool`.
+- Rust supporting edition 2024, rustfmt, and Clippy.
+- [cargo-nextest](https://nexte.st/docs/installation/) on the build and run
+  machines; using the same version is recommended.
+- Base network tests: `sudo`, `ip` (iproute2), and `timeout` (coreutils).
+  TCP cases additionally need `ethtool`; impairment cases need `tc`.
 - Native build dependencies. On Ubuntu/Debian:
 
   ```sh
@@ -23,157 +35,207 @@ milestones toward userspace TCP and async framework support.
 
 The crate builds vendored libxdp/libbpf; system libxdp is not required.
 
-## Run the smoke test
+## Build once, run the archive
+
+Run these commands as your normal user:
 
 ```sh
-python3 scripts/test_xdp.py
+# Build the Rust runner and create target/network-tests.tar.zst.
+cargo run --package xtask --locked --jobs 1 -- archive
+
+# Execute the archived tests without rebuilding anything.
+target/debug/xtask run
 ```
 
-Run as your normal user, **not** `sudo ...`. The launcher builds with one
-Cargo job, then uses `sudo -A` to run privileged `unittest` cases using the same
-Python interpreter. Cargo never runs as root.
+The archive is the stable-named deliverable: it contains the integration-test
+executable, nextest metadata, and associated build artifacts. Re-run it without
+Cargo or rustc by invoking the already-built `xtask` binary. Rebuild the archive
+after changing test/library code; `run` deliberately does not rebuild or refresh it.
 
-Per-test resource contexts create a fresh, uniquely named network namespace and veth pair
-for each case, with fixed test MAC addresses and IPv6 address generation
-disabled. The two named cases cover the single-frame smoke test and
-`--stress`. The Rust binary:
+`xtask run` checks only whether it is already root: if so it runs directly;
+otherwise it uses `sudo -A` for the archive supervisor and nextest, never
+for Cargo. Missing tools or kernel capabilities fail the affected tests with
+their normal diagnostics; there is no separate requirements preflight.
+Nextest runs integration tests serially using
+[the integration profile](.config/nextest.toml), with no retries.
+The `networking` target requires the explicit `integration` Cargo feature,
+which archive creation enables. Ordinary `cargo test` runs only unprivileged
+tests; the privileged cases have no `#[ignore]` markers.
 
-1. Allocates one UMEM per endpoint with disjoint 32-frame RX and TX pools.
-2. Uses generic/SKB XDP and explicitly requests AF_XDP copy mode.
-3. Preserves the single-frame test, verifying an exact 60-byte Ethernet frame.
-4. In stress mode, fills both TX pools, checks backpressure with 16-entry
-   rings, and pauses receiver consumption while retaining all 32 RX frames.
-5. After recovery, exchanges 10,000 frames per direction, with 2,500 each of
-   60, 128, 512, and 1514 bytes. It verifies run/phase/direction identifiers,
-   sequence uniqueness, and every payload byte, accepting out-of-order arrival.
-6. Checks final frame ownership, TX completion accounting, and kernel drop and
-   invalid-descriptor counters. Prints `PASS`, or `FAIL` with a nonzero exit.
-
-The smoke and pressure phases have five-second deadlines; sustained duplex
-traffic has a ten-second deadline. The script additionally imposes process
-timeouts of 15 seconds for smoke and 30 seconds for stress, each with a
-two-second kill grace period. It removes its namespace, interfaces, and
-attached programs on exit, including ordinary interruption. An uncatchable
-kill or host crash can require manual cleanup of the namespace printed by
-`ip netns list`.
-
-The Python entry point runs privileged unittest cases through `sudo -A`
-with an additional 60-second overall deadline and five-second kill grace.
-
-The loss-free stress test paces traffic with an eight-frame outstanding
-window. The pressure phase intentionally retains buffers but does not send
-beyond RX capacity; it is not an intentional packet-loss/overload test.
-
-This tests actual AF_XDP transmission, XDP redirection, and reception through
-veth. It does **not** establish physical-NIC native XDP or zero-copy support,
-and does not touch the host's active interfaces or routes.
-
-If bpffs is not mounted, libxdp may report that it is loading a single program
-without its dispatcher. This is sufficient for these isolated interfaces; the
-test does not mount bpffs or need to share an interface with other XDP programs.
-libbpf may also log that it is skipping libxdp metadata sections.
-
-The binary takes `[--stress] <tx-interface> <rx-interface>` arguments. Use the
-script: running it directly on active interfaces can redirect their ingress
-traffic. Its Ethernet frames use the MAC addresses configured by the script.
-
-## Packet I/O API
-
-`xdp-net::PacketSocket` owns queue-zero resources and keeps raw descriptors
-private. `try_send()` copies into a free TX frame and returns `false` on
-backpressure; `progress()` performs bounded, nonblocking queue maintenance.
-`receive()` returns a borrowed `ReceivedFrame` that recycles its RX frame on
-drop. Buffers are not reallocated or reused while kernel-owned, and a queue
-maintenance error stops the socket rather than retrying ambiguous ownership.
-The API is currently limited to the small, fixed pools used by the tests.
-
-`transmit()` reserves a writable TX token and a pending-queue slot; dropping
-an unused token returns the frame, including during unwinding. `XdpDevice`
-implements smoltcp's Ethernet `Device` with paired RX/TX tokens, a 1514-byte
-Ethernet frame limit (1500-byte IP MTU), and software checksums. If no reply
-buffer is available, a paired receive leaves the incoming packet queued.
-Call `XdpDevice::progress()` before and after bounded smoltcp polling to drive
-completions/refills and surface I/O errors.
-
-## Run TCP interoperability tests
+Filter and list cases using nextest filtersets:
 
 ```sh
-python3 scripts/test_tcp.py
+target/debug/xtask run --list
+target/debug/xtask run 'test(raw::)'
+target/debug/xtask run 'test(sync_tcp::)'
+target/debug/xtask run 'test(async_tcp::)'
+target/debug/xtask run 'test(cancelled) or test(reset)'
 ```
 
-Like the raw test, run as your normal user. The launcher builds with one Cargo
-job, then elevates only the unittest runner. Each test gets separate Linux-client and
-userspace-server namespaces:
+Listing does not require sudo. A run matching no tests fails rather than
+reporting success.
+
+### Native nextest commands
+
+The archive can also be created or inspected without the convenience runner:
+
+```sh
+cargo nextest archive -p xdp-net-test --test networking --features integration --locked \
+  --build-jobs 1 --archive-file target/network-tests.tar.zst
+cargo nextest list --archive-file target/network-tests.tar.zst
+```
+
+The underlying execution command is:
+
+```sh
+sudo -A /absolute/path/to/cargo-nextest nextest run \
+  --archive-file target/network-tests.tar.zst \
+  --profile integration --no-tests fail
+```
+
+Use the supervised `xtask run` normally: it additionally removes run-owned
+namespaces after interrupted or terminated test processes, whose Rust
+destructors cannot run. Native nextest execution has only ordinary RAII
+cleanup; it can require manual namespace cleanup
+after process termination.
+
+Nextest itself must be installed when running an archive, but Cargo is not
+required for archive execution. For another compatible machine, transfer the
+archive, nextest, and the same project sources, install native runtime/network
+prerequisites, and use nextest's `--workspace-remap` if the checkout moved.
+Archives are platform-specific, not universally portable executables.
+
+## What the tests verify
+
+All 28 cases are defined in
+[the Rust integration target](crates/xdp-net-test/tests/networking.rs).
+Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
+namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
+independent Linux kernel peer:
 
 ```text
 Linux TCP/IP, 192.0.2.1/24 <-- veth --> XdpDevice + smoltcp, 192.0.2.2/24
 ```
 
-The server IP is never assigned to the kernel. The harness disables and reads
-back checksum/segmentation/coalescing offloads only on its own veth endpoints;
-physical interfaces and host-wide settings are untouched.
+The server IP is never assigned to the kernel. Server code runs on a dedicated
+Rust thread inside its namespace, not as an external diagnostic process.
+The test thread enters the client namespace and restores its original
+namespace on cleanup.
 
-Resource contexts enter the client namespace for standard-library socket
-operations, then restore the original namespace during cleanup. Echo tests start their
-own managed Rust server and send `stop` on its stdin at teardown. The server
-waits for accepted connections to close and verifies final packet ownership.
-There is no suite-wide connection count or dependency on test order.
+### Raw packets: 2 cases
 
-Verified cases:
+- A complete 60-byte Ethernet frame and TX completion.
+- Bidirectional pressure and 10,000 frames per direction: 2,500 each of 60,
+  128, 512, and 1514 bytes. Verify all bytes, per-run identifiers, sequences,
+  duplicates, and final ownership accounting.
+- Exhaust 32-frame RX/TX pools with 16-entry rings, pause receiver
+  consumption, then recover without premature reuse or kernel drops.
+
+The loss-free duplex phase uses an eight-frame outstanding window; pressure
+tests do not send beyond RX capacity. These are not arbitrary-overload
+loss-free guarantees.
+
+### Synchronous TCP: 10 cases
 
 - Dynamic ARP resolution and exact ICMP echo.
-- 100 sequential connections with short writes and eight concurrent clients.
-- Exact 1 MiB echo through 4 KiB smoltcp socket buffers.
-- A paused reader that demonstrably advertises a zero TCP window, followed by
-  complete recovery.
-- Graceful EOF, an injected reset, and subsequent reconnect.
-- Observable 40 ms client-egress delay with qdisc traffic counters.
-- Dropped client ACKs with nonzero qdisc drop counters and captured smoltcp
-  payload retransmission, followed by exact-once delivery and recovery.
-- Userspace active open to a Linux echo server with another exact 1 MiB transfer.
-- A two-second smoltcp connection timeout while TCP replies are blackholed
-  but ARP remains enabled.
+- Short/near-MTU payloads and an exact 1 MiB echo through 4 KiB socket buffers.
+- 100 sequential connections and eight concurrent Linux clients.
+- Paused-reader flow control with an observed zero TCP window and recovery.
+- Graceful EOF, reset, and reconnect.
+- Actual 40 ms client-egress delay, verified with qdisc counters and timing.
+- Dropped client ACKs with nonzero qdisc drops and captured smoltcp
+  retransmission, followed by exact-once delivery.
+- Active TCP open to a Linux echo server with another exact 1 MiB transfer.
+- A two-second smoltcp connection timeout with TCP replies blocked and ARP
+  still enabled.
 
-An independent AF_PACKET capture verifies Ethernet size limits and IPv4/TCP
-checksums. Capture errors or dropped capture packets fail the test rather than
-silently weakening the evidence. Each Rust process verifies final frame
-accounting and TX reclamation and reports kernel drop/descriptor statistics.
+### Async TCP: 15 cases
 
-Network operations have subprocess deadlines, and the complete harness has a
-120-second process limit with a ten-second kill grace period. Known child
-processes, impairment qdiscs, and namespaces are cleaned up on ordinary exit,
-errors, and interruption. Uncatchable termination can require manual cleanup
-of `xdp-tcp-client-*` / `xdp-tcp-server-*` namespaces shown by `ip netns list`.
+Run the same ten scenarios through futures-io TCP sockets on Tokio LocalSet,
+plus:
 
-The diagnostic's addresses, MAC, ports, buffers, and listener count are fixed
-test settings, not a general server API. Its synchronous loop processes
-bounded ingress batches and advances timers even without TCP ingress. Async
-listeners/streams and Tokio integration are the next milestone.
+- Partial writes and a 1 MiB response sent only after the Linux peer observes
+  write-half EOF.
+- Cancellation and reclamation of 32 pending connects under a TCP blackhole.
+- A cancelled pending read followed by a successful exact read.
+- Reactor shutdown waking a pending accept.
+- TCP progress during unrelated ingress, with a Tokio heartbeat that must
+  progress without any observed scheduling gap reaching 500 ms.
 
-## Selecting and inspecting tests
+The [Rust capture helper](crates/xdp-net-test/src/capture.rs) checks
+Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
+and retransmission evidence. Capture errors or dropped capture packets fail
+the case. Offloads are disabled and read back only on test-owned veths.
+Impairment is applied on Linux-client egress because AF_XDP copy-mode TX
+bypasses the normal server egress qdisc.
 
-The tests use Python's built-in `unittest`; no pip packages or virtual
-environment are required. The launchers support standard unittest options
-plus a read-only `--list` mode:
+Each successful case verifies TX completion accounting and final RX/TX
+ownership; async runs additionally require zero remaining sockets. Typed
+server reports verify connection and reset counts without stdout matching.
+One additional harness case deliberately panics after actual TCP traffic and
+verifies RAII server shutdown, namespace restoration, and namespace deletion.
 
-```sh
-python3 scripts/test_tcp.py -v
-python3 scripts/test_tcp.py -k reset -k retransmission -q
-python3 scripts/test_xdp.py -k duplex_stress -q
-python3 scripts/test_tcp.py --list
-```
+## Safety and deadlines
 
-Listing and help do not build Rust or require sudo. Ten TCP test methods
-(including payload-size `subTest` cases) and two raw-packet methods live in
-`tests/integration/`. Use `-k` for substring/glob filtering, repeated `-k`
-options for alternatives, and `-f` to stop on the first failure. A selection
-matching no tests fails rather than reporting a misleading success.
+- Normal errors and panics clean up server threads, capture, qdiscs, and
+  namespaces through RAII.
+- Nextest terminates a test after two 30-second slow periods, with a
+  ten-second grace period. Protocol and command operations also have
+  deadlines.
+- The supervisor has a 180-second overall run limit and a 45-second kill
+  grace, and sweeps only namespaces bearing its unique invocation identifier.
+  An unexpected namespace leak makes an otherwise successful run fail.
+- Uncatchable supervisor termination or a host crash can still require
+  manual removal of the affected `xdp-rust-*` namespaces shown by `ip netns list`.
+- Tests never change physical-interface offloads, host routes, or global
+  sysctls, and do not mount bpffs.
 
-Tests run serially. Shared `TestCase` setup and `ExitStack` resource contexts
-own namespaces, processes, captures, and cleanup, including interruption.
-Failures are reported per test/subtest with captured diagnostics. Privileged
-Python bytecode writes are disabled to avoid root-owned cache files in the
-worktree. Rust ownership tests remain under `cargo test`.
+Generic XDP/copy mode over veth does not establish physical-NIC native XDP,
+zero-copy, or DPDK-equivalent performance. If bpffs is not mounted, libxdp
+may warn that it is loading a single program without its dispatcher; that is
+sufficient for these isolated interfaces.
+
+## Library APIs
+
+`PacketSocket` owns queue-zero resources and keeps raw descriptors private.
+`try_send()` returns `false` on bounded backpressure; `progress()` performs
+nonblocking queue maintenance. `receive()` returns a borrowed `ReceivedFrame`
+that recycles on drop. `transmit()` reserves a writable token and a pending
+slot; an unused token returns both, including during unwinding.
+
+`XdpDevice` implements smoltcp's Ethernet `Device` with paired RX/TX tokens,
+a 1514-byte Ethernet limit (1500-byte IP MTU), and software checksums.
+Paired RX remains queued when no reply buffer is available.
+
+`runtime::Reactor` owns the device/interface and drives completions, refills,
+bounded ingress, egress, and timers with cooperative yields. The core library
+has no Tokio dependency. It currently polls continuously even while idle.
+
+Use `TcpListener`/`TcpStream` on one thread. In Tokio, use a current-thread
+runtime with `LocalSet` and `spawn_local`, not `spawn`.
+`TcpListener::bind(&handle, port, backlog, options)` creates a bounded backlog;
+`accept().await` transfers a connection. `TcpStream::connect()` selects an
+unused ephemeral port. Streams implement futures-io traits; explicit Tokio
+I/O/hyper/axum/tonic adapters remain future work.
+
+Writes preserve partial-I/O semantics. `flush()` waits for acknowledgment;
+`close()` flushes then issues write-half FIN while retaining the readable
+half. Cancelling accept/read/write does not consume additional data or
+connections. Cancelling connect aborts its socket.
+
+The 128-socket cap includes listener backlog, live streams, and closing
+sockets. Exceeding it returns `OutOfMemory`. Buffers default to 4 KiB per
+direction and can be configured from 1 byte to 1 MiB.
+
+For graceful shutdown, drop listeners, close/drop streams, wait for
+`socket_count()` to reach zero, and call `handle.shutdown()`. The reactor
+returns the device for final checks. Failure/shutdown with live sockets wakes
+pending operations with `BrokenPipe`; reactor cancellation cannot flush
+outstanding packets.
+
+The two-second orphan-close/reset deadline fails the reactor explicitly on
+expiry. TIME_WAIT entries are reclaimed early rather than implementing full
+2-MSL retention. These are prototype limitations.
 
 ## Development checks
 

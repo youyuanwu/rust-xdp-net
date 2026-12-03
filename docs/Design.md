@@ -1,8 +1,8 @@
 # Design: AF_XDP-backed async networking
 
-Status: owned packet queues, sustained raw-I/O verification, and synchronous
-smoltcp TCP/IP interoperability are implemented. The async/runtime/framework
-layers below remain proposed.
+Status: owned packet queues, sustained raw-I/O verification, synchronous
+smoltcp TCP/IP, and a cooperative reactor with thread-local async TCP are
+implemented. HTTP/framework integration below remains proposed.
 
 ## Objective
 
@@ -19,15 +19,15 @@ performance parity are separate goals. AF_XDP still involves kernel execution;
 copy mode also copies packet data between kernel buffers and UMEM. Neither
 native XDP nor AF_XDP zero-copy implies application-level zero-copy.
 
-The userspace TCP echo milestone now communicates with an ordinary Linux TCP
-peer over isolated veths. The next milestone is the reactor and async socket
-API, keeping the kernel-peer tests as interoperability gates.
+Both synchronous and async userspace TCP now communicate with an ordinary
+Linux peer over isolated veths. The next milestone is HTTP integration,
+keeping the kernel-peer tests as interoperability gates.
 
 ## Current evidence
 
 The [packet-I/O library](../crates/xdp-net/src/lib.rs),
-[smoke-test crate](../crates/xdp-smoke/src/main.rs), and
-[raw unittest cases](../tests/integration/test_xdp.py) already demonstrate:
+[packet test helpers](../crates/xdp-net-test/src/packets.rs), and
+[Rust integration cases](../crates/xdp-net-test/tests/networking.rs) already demonstrate:
 
 - AF_XDP socket creation through xsk-rs/libxdp.
 - Generic/SKB XDP redirection and explicitly selected AF_XDP copy mode.
@@ -48,8 +48,8 @@ Focused unit tests cover ownership violations, invalid descriptors, and RX
 lease recovery during unwinding.
 
 The [smoltcp device adapter](../crates/xdp-net/src/device.rs),
-[TCP diagnostic](../crates/tcp-smoke/src/main.rs), and
-[kernel-peer unittest cases](../tests/integration/test_tcp.py) additionally demonstrate:
+[synchronous TCP helpers](../crates/xdp-net-test/src/sync_tcp.rs), and
+[kernel-peer Rust cases](../crates/xdp-net-test/tests/networking.rs) additionally demonstrate:
 
 - Paired RX/TX token reservation without consuming RX under TX backpressure,
   with unused TX reservations returned on drop or unwinding.
@@ -68,17 +68,55 @@ The [smoltcp device adapter](../crates/xdp-net/src/device.rs),
 
 The TCP harness verifies namespace-scoped offload changes before testing,
 fails if capture evidence is incomplete, and keeps the server IP out of the
-kernel configuration. These tests do not establish native-driver operation,
-zero-copy, async semantics, or performance parity.
+kernel configuration.
 
-The [launchers](../scripts/test_tcp.py) build Rust without root and then
-elevate built-in unittest using the same Python interpreter. Per-test
-[resource contexts](../tests/integration/resources.py) own fresh namespaces, known child
-processes, capture lifetime, and cleanup, restoring the runner's original
-network namespace after each TCP case. Echo-server contexts request graceful
-shutdown over stdin and still verify final ownership; they do not depend on
-a fixed suite-wide connection count. Cases support independent selection and
-payload-size subtests without external Python dependencies or parallel execution.
+The [reactor](../crates/xdp-net/src/runtime.rs),
+[async TCP API](../crates/xdp-net/src/tcp.rs), and
+[Tokio LocalSet helpers](../crates/xdp-net-test/src/async_tcp.rs) now pass all
+the kernel-peer scenarios through futures-io traits. The
+[async Rust cases](../crates/xdp-net-test/tests/networking.rs) additionally verify:
+
+- Partial writes, pending read/write/flush wakeups, EOF versus reset, and
+  receiving a full response after local write-half close.
+- A cancelled pending accept, cancellation of reads without losing bytes,
+  and 32 cancelled connects with no socket accumulation.
+- Reactor shutdown waking a pending accept and failure wakeups in unit tests.
+- Cooperative scheduling under unrelated ingress, with a Tokio heartbeat
+  that progresses and never observes a gap of 500 ms or more.
+- Final socket reclamation, complete TX reclamation, and RX ownership
+  conservation.
+
+These are functional tests, not evidence of native-driver operation,
+zero-copy, low idle CPU consumption, HTTP compatibility, or performance parity.
+
+All integration cases are ordinary Rust `#[test]` functions in a target gated
+by the explicit `integration` Cargo feature, not ignored tests. Default
+`cargo test` runs only unprivileged cases. The
+[archive runner](../xtask/src/main.rs) enables the feature and builds a
+stable `target/network-tests.tar.zst` through nextest as the normal user.
+It then elevates only a supervisor and nextest archive execution, never
+Cargo or a new build. Repeated archive runs reuse the same compiled tests.
+The [integration profile](../.config/nextest.toml) runs tests serially with
+explicit slow-test termination.
+
+The runner checks only effective UID: execution runs directly when already
+root, otherwise it uses `sudo -A`. Archive building remains unprivileged.
+There is no requirement-group registry, discovery parsing, or global
+capability preflight. Each selected case performs its actual setup and fails
+with normal diagnostics if tools, privileges, or kernel support are missing.
+Unsupported environments are not reported as passing tests.
+
+Per-test [RAII helpers](../crates/xdp-net-test/src/lib.rs) own
+namespaces, capture, impairment, and server threads. Test-local raw,
+synchronous TCP, and async TCP modules call `xdp-net` directly inside their
+namespaces, using typed control
+channels and reports rather than parsing subprocess stdout. The independent
+peer uses ordinary Rust standard-library TCP sockets backed by Linux.
+Namespace guards restore the current test thread's original namespace.
+Nextest filtersets select cases independently; the supervisor also removes
+only its invocation-owned namespace names after process termination, when
+Rust destructors cannot run. Unexpected leaks fail otherwise successful runs.
+There are no Python tests or Python runtime dependencies.
 
 Machine inspection on 2026-12-03 found Linux `7.0.0-1019-azure` with BPF and
 AF_XDP enabled. Both `eth0` (`hv_netvsc`) and `ens1` (`mana`) advertise native
@@ -106,13 +144,16 @@ xsk-rs -> libxdp-sys -> libxdp/libbpf -> Linux AF_XDP
 
 ### Dependency and crate boundaries
 
-- Keep `xdp-smoke` as a small diagnostic and integration test.
+- Keep three workspace crates: `xdp-net` for the production library,
+  `xdp-net-test` for a test-support library under `src/` and thin integration
+  cases under `tests/`, and `xtask` for nextest archive building and supervision.
+  Test helpers have no standalone CLI wrappers or stdin/stdout control path.
 - Keep reusable packet I/O in `xdp-net` and add the smoltcp adapter there.
 - Use xsk-rs rather than adding a new bindgen/sys crate. It already provides
   resource lifetimes, memory mapping, configuration, queue operations, and
   frame access.
-- Use smoltcp with Ethernet, IPv4, TCP, and automatic ICMP echo replies for
-  interoperability testing. Enable async support with the future socket API.
+- Use smoltcp with Ethernet, IPv4, TCP, async wakers, and automatic ICMP echo
+  replies for interoperability testing.
   Add other protocols when their tests require them.
 - Add framework adapters only after async TCP works. Split them into a utility
   crate if their dependencies justify it; do not scaffold the entire DPDK
@@ -218,8 +259,8 @@ lifetimes; do not manually unmap memory still referenced by live sockets.
 
 ## Reactor and async sockets
 
-Start with a cooperative single-threaded polling worker, following the
-reference project's model:
+The initial implementation uses a cooperative single-threaded polling worker,
+following the reference project's model:
 
 1. Drain completions and replenish the fill ring.
 2. Flush pending TX.
@@ -232,17 +273,38 @@ Advance timers and egress even when ingress is empty. Limit ingress work so a
 packet flood cannot indefinitely delay ACKs, retransmissions, shutdown, or
 application tasks.
 
-The existing smoke test uses blocking polling; do not copy that behavior onto
-a Tokio executor thread. Initially accept the CPU cost of cooperative
-continuous polling. A later idle-wait implementation may use AF_XDP
+The synchronous TCP helper sleeps between polls; that behavior is not used
+on the Tokio executor thread. The reactor initially accepts the CPU cost of
+cooperative continuous polling. A later idle-wait implementation may use AF_XDP
 readiness, but must also wake for application-originated TX, shutdown,
 completions, and the next smoltcp timer deadline. RX readiness alone is not
 sufficient.
 
-Async sockets should use smoltcp's send/receive wakers and expose
-`futures_io::AsyncRead`/`AsyncWrite`, with explicit compatibility adapters for
-Tokio consumers. Verify accept, active connect, partial I/O, backpressure, EOF,
-reset, half-close, and cancellation behavior.
+Async sockets use smoltcp's send/receive wakers and expose
+`futures_io::AsyncRead`/`AsyncWrite`. `flush()` waits for acknowledgment and
+`close()` flushes before issuing write-half FIN, retaining the readable half.
+Cancelled accept/read/write operations do not transfer additional data or
+connections. Cancelled connects become aborted, reactor-owned closing sockets.
+Tokio/framework I/O compatibility adapters remain future work.
+
+The reactor caps the socket set at 128 entries, including listener backlog,
+active streams, and closing sockets. An accept reserves its replacement
+before transferring a connection; exhaustion returns an explicit
+`OutOfMemory` error without consuming it. TCP buffers default to 4 KiB per
+direction and are individually capped at 1 MiB.
+
+Dropped streams enter bounded graceful close, while cancelled connects and
+dropped listeners abort. Closed sockets with a pending RST are retained until
+smoltcp submits the reset. A two-second close/reset deadline fails the reactor
+explicitly rather than silently losing ownership. TIME_WAIT sockets are
+reaped early, so full 2-MSL retention and refined per-connection close-timeout
+policy remain production-readiness work.
+
+The application normally drops listeners, closes/drops streams, and waits for
+zero sockets before requesting shutdown. Shutdown with live sockets or a
+reactor failure aborts them and wakes pending I/O with `BrokenPipe`.
+`Reactor::run()` returns its device after bounded TX draining. Cancelling the
+reactor future also wakes sockets, but cannot flush packets.
 
 Initially the reactor and its sockets are thread-local. Document that they
 cannot be passed to `tokio::spawn` when they are not `Send`; use a local
@@ -422,8 +484,10 @@ DPDK-equivalent performance from functional parity.
 2. Completed: a single-queue smoltcp `XdpDevice` in `xdp-net`.
 3. Completed: ARP and synchronous TCP interoperability against the
    namespace-isolated Linux peer, including flow control and measured impairment.
-4. Next: add the reactor and async socket layer, retaining the existing
-   interoperability and packet ownership gates.
+4. Completed: the cooperative reactor and async socket layer, verified on Tokio
+   LocalSet with the existing interoperability and packet ownership gates.
+5. Next: add explicit HTTP I/O/executor adapters and a hyper HTTP/1.1 test,
+   then axum and tonic integrations.
 
-This sequence validates the AF_XDP-specific risks first and preserves a
-working, small diagnostic while building toward application-level support.
+This sequence validates the AF_XDP-specific risks first and preserves the
+raw-packet regression tests while building toward application-level support.

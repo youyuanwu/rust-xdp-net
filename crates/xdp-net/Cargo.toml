@@ -8,5 +8,6 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+futures-io.workspace = true
 smoltcp.workspace = true
 xsk-rs.workspace = true

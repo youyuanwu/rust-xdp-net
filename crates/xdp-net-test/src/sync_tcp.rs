@@ -1,11 +1,10 @@
 use std::{
-    env,
-    io::{self, Write},
-    process::ExitCode,
+    sync::mpsc::TryRecvError,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use super::{Control, Event, Mode, Report};
 use anyhow::{Context, Result, ensure};
 use smoltcp::{
     iface::{Config, Interface, PollIngressSingleResult, SocketSet},
@@ -21,31 +20,8 @@ const BUFFER_SIZE: usize = 4096;
 const CLIENT_BYTES: usize = 1024 * 1024;
 const LISTENERS: usize = 16;
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("FAIL: {error:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    ensure!(
-        ((args.len() == 2 || args.len() == 3) && args[1] == "serve")
-            || (args.len() == 2 && matches!(args[1].as_str(), "connect" | "timeout")),
-        "usage: tcp-smoke <interface> serve [connections] | <interface> connect | <interface> timeout"
-    );
-    let expected = if args[1] == "serve" && args.len() == 3 {
-        let expected = args[2].parse().context("invalid connection count")?;
-        ensure!(expected > 0, "connection count must be positive");
-        Some(expected)
-    } else {
-        None
-    };
-    let mut device = XdpDevice::open(&args[0])?;
+pub(super) fn run(mode: Mode, control: Option<Control>) -> Result<Report> {
+    let mut device = XdpDevice::open("server0")?;
     let mut config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into());
     config.random_seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64
         ^ u64::from(std::process::id());
@@ -57,18 +33,30 @@ fn run() -> Result<()> {
     });
     let mut sockets = SocketSet::new(vec![]);
     let started = Instant::now();
-    if args[1] == "serve" {
-        serve(&mut interface, &mut device, &mut sockets, started, expected)?;
+    let report = if mode == Mode::Serve {
+        serve(
+            &mut interface,
+            &mut device,
+            &mut sockets,
+            started,
+            control.context("synchronous server control missing")?,
+        )?
     } else {
+        ensure!(
+            matches!(mode, Mode::Connect | Mode::Timeout),
+            "unsupported synchronous TCP operation"
+        );
         connect(
             &mut interface,
             &mut device,
             &mut sockets,
             started,
-            args[1] == "timeout",
+            mode == Mode::Timeout,
         )?;
-    }
-    finish(&mut interface, &mut device, &mut sockets, started)
+        Report::default()
+    };
+    finish(&mut interface, &mut device, &mut sockets, started)?;
+    Ok(report)
 }
 
 fn now(started: Instant) -> StackInstant {
@@ -152,21 +140,8 @@ fn serve(
     device: &mut XdpDevice,
     sockets: &mut SocketSet<'_>,
     started: Instant,
-    expected: Option<usize>,
-) -> Result<()> {
-    let mut control = expected.is_none().then(|| {
-        thread::spawn(|| -> io::Result<()> {
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            if line.trim() != "stop" {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "expected 'stop' on server stdin",
-                ));
-            }
-            Ok(())
-        })
-    });
+    control: Control,
+) -> Result<Report> {
     let mut stopping = None;
     let mut connections = Vec::with_capacity(LISTENERS);
     for _ in 0..LISTENERS {
@@ -174,21 +149,20 @@ fn serve(
         listener.listen((LOCAL_IP, 8000))?;
         connections.push((sockets.add(listener), Echo::new()));
     }
-    println!("READY: userspace TCP echo {LOCAL_IP}:8000; buffers={BUFFER_SIZE}");
-    io::stdout().flush()?;
+    control
+        .events
+        .send(Event::Ready)
+        .context("readiness receiver closed")?;
     let (mut accepted, mut closed, mut resets, mut received, mut sent) = (0, 0, 0, 0, 0);
     loop {
-        if control.as_ref().is_some_and(|reader| reader.is_finished()) {
-            control
-                .take()
-                .expect("control reader exists")
-                .join()
-                .map_err(|_| anyhow::anyhow!("server control reader panicked"))??;
-            stopping = Some(Instant::now());
+        match control.stop.try_recv() {
+            Ok(()) => stopping = Some(Instant::now()),
+            Err(TryRecvError::Disconnected) if stopping.is_none() => {
+                stopping = Some(Instant::now())
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
         }
-        if expected.is_some_and(|limit| closed >= limit)
-            || (stopping.is_some() && accepted == closed)
-        {
+        if stopping.is_some() && accepted == closed {
             break;
         }
         if let Some(requested) = stopping {
@@ -199,7 +173,7 @@ fn serve(
         }
         ensure!(
             started.elapsed() < Duration::from_secs(60),
-            "server deadline: accepted={accepted}, closed={closed}, expected={expected:?}"
+            "server deadline: accepted={accepted}, closed={closed}"
         );
         tick(interface, device, sockets, started)?;
         for (handle, echo) in &mut connections {
@@ -225,17 +199,15 @@ fn serve(
             }
         }
     }
-    if let Some(expected) = expected {
-        ensure!(
-            accepted == expected,
-            "accepted unexpected connections: {accepted}"
-        );
-    }
     println!(
         "PASS: TCP server accepted={accepted}, closed={closed}, resets={resets}, \
          received={received}, echoed={sent}"
     );
-    Ok(())
+    Ok(Report {
+        accepted,
+        closed,
+        resets,
+    })
 }
 
 fn connect(
