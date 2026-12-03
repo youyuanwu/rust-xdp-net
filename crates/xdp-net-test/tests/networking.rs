@@ -22,6 +22,15 @@ mod harness {
     network_case!(panic_cleanup, support::panic_cleanup());
 }
 
+mod http {
+    use super::*;
+    network_case!(
+        keep_alive_large_body_and_backpressure,
+        support::http1_keep_alive()
+    );
+    network_case!(concurrent_requests, support::http1_concurrent());
+}
+
 macro_rules! echo_cases {
     ($backend:expr) => {
         network_case!(

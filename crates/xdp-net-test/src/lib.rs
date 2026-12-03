@@ -5,6 +5,7 @@
 
 mod async_tcp;
 mod capture;
+mod http;
 mod packet;
 mod packets;
 mod peer;
@@ -297,6 +298,7 @@ pub enum Backend {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Serve,
+    Http,
     Connect,
     Timeout,
     Cancel,
@@ -358,7 +360,7 @@ impl Server {
             events: received,
             thread: Some(task),
             report: None,
-            managed: mode == Mode::Serve,
+            managed: matches!(mode, Mode::Serve | Mode::Http),
         };
         if let Err(error) = server.event(Event::Ready) {
             server.stop.take();
@@ -414,6 +416,34 @@ impl Drop for Server {
 
 pub fn raw(stress: bool) -> Result<()> {
     topology(true, |_| packets::run("xdp-tx", "xdp-rx", stress))
+}
+
+pub fn http1_keep_alive() -> Result<()> {
+    topology(false, |network| {
+        let mut server = Server::start(network, Backend::Async, Mode::Http)?;
+        http::keep_alive()?;
+        let report = server.finish()?;
+        ensure!(
+            report.accepted == 1 && report.closed == 1 && report.resets == 0,
+            "HTTP keep-alive connection accounting mismatch: {report:?}"
+        );
+        network.capture().wait(|stats| stats.zero_windows > 0)?;
+        Ok(())
+    })
+}
+
+pub fn http1_concurrent() -> Result<()> {
+    topology(false, |network| {
+        let mut server = Server::start(network, Backend::Async, Mode::Http)?;
+        http::concurrent()?;
+        let report = server.finish()?;
+        ensure!(
+            report.accepted == 8 && report.closed == 8 && report.resets == 0,
+            "HTTP concurrent connection accounting mismatch: {report:?}"
+        );
+        network.capture().wait(|stats| stats.tcp_packets > 0)?;
+        Ok(())
+    })
 }
 
 pub enum Scenario {

@@ -1,8 +1,9 @@
 # Design: AF_XDP-backed async networking
 
 Status: owned packet queues, sustained raw-I/O verification, synchronous
-smoltcp TCP/IP, and a cooperative reactor with thread-local async TCP are
-implemented. HTTP/framework integration below remains proposed.
+smoltcp TCP/IP, a cooperative reactor with thread-local futures-io TCP, and
+hyper HTTP/1.1 interoperability through tokio-util compatibility are implemented.
+Axum, HTTP/2, and tonic integration below remains proposed.
 
 ## Objective
 
@@ -20,7 +21,8 @@ copy mode also copies packet data between kernel buffers and UMEM. Neither
 native XDP nor AF_XDP zero-copy implies application-level zero-copy.
 
 Both synchronous and async userspace TCP now communicate with an ordinary
-Linux peer over isolated veths. The next milestone is HTTP integration,
+Linux peer over isolated veths. Hyper HTTP/1.1 now works on Tokio LocalSet;
+the next framework milestone is axum routing,
 keeping the kernel-peer tests as interoperability gates.
 
 ## Current evidence
@@ -86,8 +88,29 @@ the kernel-peer scenarios through futures-io traits. The
 - Final socket reclamation, complete TX reclamation, and RX ownership
   conservation.
 
+Applications use `tokio-util`'s `compat` feature to adapt futures-io streams
+to Tokio read/write traits, preserving partial I/O, acknowledgment flushes,
+and write-half shutdown. The production library has no Tokio dependency or
+custom Tokio I/O implementation. The
+[HTTP helpers](../crates/xdp-net-test/src/http.rs) verify hyper HTTP/1.1 over
+`hyper_util::rt::TokioIo::new(stream.compat())`, with the reactor and
+connection tasks on one LocalSet:
+
+- Multiple requests on one persistent connection, including empty and exact
+  1 MiB request/response bodies with 4 KiB TCP buffers.
+- A paused Linux reader with captured zero-window flow control and recovery.
+- A client write-half FIN before reading the final response, followed by
+  server EOF and complete socket/frame reclamation.
+- Eight concurrent Linux clients with exact 64 KiB responses.
+
+The client uses ordinary Linux TCP sockets and validates HTTP status, framing,
+and response bytes independently of hyper. The existing timer-fairness and
+ownership gates also cover these HTTP scenarios. HTTP/1.1 uses `spawn_local`
+and needs no separate hyper executor implementation.
+
 These are functional tests, not evidence of native-driver operation,
-zero-copy, low idle CPU consumption, HTTP compatibility, or performance parity.
+zero-copy, low idle CPU consumption, HTTP/2/framework compatibility, or
+performance parity.
 
 All integration cases are ordinary Rust `#[test]` functions in a target gated
 by the explicit `integration` Cargo feature, not ignored tests. Default
@@ -285,7 +308,10 @@ Async sockets use smoltcp's send/receive wakers and expose
 `close()` flushes before issuing write-half FIN, retaining the readable half.
 Cancelled accept/read/write operations do not transfer additional data or
 connections. Cancelled connects become aborted, reactor-owned closing sockets.
-Tokio/framework I/O compatibility adapters remain future work.
+Applications adapt these streams with `tokio_util::compat::FuturesAsyncReadCompatExt`;
+the wrapper's `poll_shutdown` delegates to the same write-half-close operation.
+Hyper HTTP/1.1 wraps `stream.compat()` in `TokioIo` on a LocalSet.
+Other framework integrations remain future work.
 
 The reactor caps the socket set at 128 entries, including listener backlog,
 active streams, and closing sockets. An accept reserves its replacement
@@ -418,7 +444,7 @@ not accumulate sockets or frames.
 
 Add gates in increasing dependency order:
 
-1. hyper HTTP/1.1 request/response.
+1. Completed: hyper HTTP/1.1 request/response on Tokio LocalSet.
 2. axum routing and concurrent requests.
 3. HTTP/2 persistent and multiplexed requests.
 4. tonic unary and streaming gRPC.
@@ -486,8 +512,10 @@ DPDK-equivalent performance from functional parity.
    namespace-isolated Linux peer, including flow control and measured impairment.
 4. Completed: the cooperative reactor and async socket layer, verified on Tokio
    LocalSet with the existing interoperability and packet ownership gates.
-5. Next: add explicit HTTP I/O/executor adapters and a hyper HTTP/1.1 test,
-   then axum and tonic integrations.
+5. Completed: tokio-util compatibility and hyper HTTP/1.1 on LocalSet,
+   including keep-alive, large bodies, backpressure, half-close, and concurrency.
+6. Next: axum routing, followed by HTTP/2 and tonic integrations with explicit
+   local-executor compatibility checks.
 
 This sequence validates the AF_XDP-specific risks first and preserves the
 raw-packet regression tests while building toward application-level support.

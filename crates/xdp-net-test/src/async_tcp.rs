@@ -139,8 +139,13 @@ async fn application(
     mode: Mode,
     control: Option<Control>,
 ) -> Result<Report> {
-    if mode == Mode::Serve {
-        return serve(handle, control.context("async server control missing")?).await;
+    if matches!(mode, Mode::Serve | Mode::Http) {
+        return serve(
+            handle,
+            control.context("async server control missing")?,
+            mode,
+        )
+        .await;
     }
     match mode {
         Mode::Connect => connect(handle).await,
@@ -154,7 +159,7 @@ async fn application(
             .await
         }
         Mode::Shutdown => shutdown_pending(handle).await,
-        Mode::Serve => unreachable!("serve handled above"),
+        Mode::Serve | Mode::Http => unreachable!("serve handled above"),
     }?;
     Ok(Report::default())
 }
@@ -163,7 +168,7 @@ fn peer(port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), port)
 }
 
-async fn serve(handle: &ReactorHandle, control: Control) -> Result<Report> {
+async fn serve(handle: &ReactorHandle, control: Control, mode: Mode) -> Result<Report> {
     let mut listener = TcpListener::bind(handle, 8000, 16, OPTIONS)?;
     ensure!(
         timeout(Duration::from_millis(5), listener.accept())
@@ -194,7 +199,13 @@ async fn serve(handle: &ReactorHandle, control: Control) -> Result<Report> {
             result = listener.accept() => {
                 let stream = result?;
                 accepted += 1;
-                tasks.spawn_local(echo(stream));
+                tasks.spawn_local(async move {
+                    if mode == Mode::Http {
+                        super::http::connection(stream).await.map(|bytes| (bytes, false))
+                    } else {
+                        echo(stream).await
+                    }
+                });
             }
             result = tasks.join_next(), if !tasks.is_empty() => {
                 let (bytes, reset) = result.context("connection task missing")?.context("connection task panicked")??;
