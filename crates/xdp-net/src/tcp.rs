@@ -17,7 +17,10 @@ use smoltcp::{
     wire::IpAddress,
 };
 
-use crate::runtime::{ReactorHandle, Shared};
+use crate::runtime::ReactorHandle;
+
+pub(crate) mod ports;
+pub use ports::PortRegistry;
 
 /// Per-socket bounded buffers and smoltcp's ingress/connection timeout.
 #[derive(Clone, Copy, Debug)]
@@ -102,17 +105,12 @@ impl TcpListener {
         let mut shared = reactor.shared.borrow_mut();
         shared.check()?;
         shared.capacity(backlog)?;
-        if port_used(&shared, port) {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "TCP port is already in use",
-            ));
-        }
+        let lease = shared.ports.listen(shared.queue_id, port)?;
         let mut handles = Vec::with_capacity(backlog);
         for _ in 0..backlog {
             let mut socket = options.socket()?;
             socket.listen(port).map_err(io::Error::other)?;
-            handles.push(shared.sockets.add(socket));
+            handles.push(shared.add_socket(socket, lease.clone()));
         }
         Ok(Self {
             reactor: reactor.clone(),
@@ -137,7 +135,8 @@ impl TcpListener {
                 let mut replacement = self.options.socket()?;
                 replacement.listen(self.port).map_err(io::Error::other)?;
                 let accepted = *handle;
-                *handle = shared.sockets.add(replacement);
+                let lease = shared.port_leases[&accepted].clone();
+                *handle = shared.add_socket(replacement, lease);
                 return Poll::Ready(Ok(TcpStream {
                     reactor: self.reactor.clone(),
                     handle: accepted,
@@ -176,19 +175,10 @@ pub struct TcpStream {
     write_closed: bool,
 }
 
-fn port_used(shared: &Shared, port: u16) -> bool {
-    shared.sockets.iter().any(|(_, socket)| {
-        let smoltcp::socket::Socket::Tcp(socket) = socket;
-        socket
-            .local_endpoint()
-            .is_some_and(|endpoint| endpoint.port == port)
-            || socket.listen_endpoint().port == port
-    })
-}
-
 impl TcpStream {
-    /// Actively connect, choosing an unused ephemeral port. Cancellation releases
-    /// the partially connected socket through the reactor's bounded cleanup path.
+    /// Actively connect, reserving an exclusive ephemeral port in the reactor's
+    /// shared registry. Cancellation releases the partially connected socket and
+    /// its reservation through the reactor's bounded cleanup path.
     /// ARP-sharing multi-queue reactors return `Unsupported` until reverse-flow
     /// steering and cross-worker port ownership are implemented.
     pub async fn connect(
@@ -207,26 +197,15 @@ impl TcpStream {
             }
             shared.capacity(1)?;
             let mut socket = options.socket()?;
-            let mut port = None;
-            for _ in 49152..=u16::MAX {
-                let candidate = shared.next_port;
-                shared.next_port = candidate.checked_add(1).unwrap_or(49152);
-                if !port_used(&shared, candidate) {
-                    port = Some(candidate);
-                    break;
-                }
-            }
-            let port = port.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "no ephemeral TCP port")
-            })?;
+            let lease = shared.ports.connect(shared.queue_id)?;
             socket
                 .connect(
                     shared.interface.context(),
                     (*remote.ip(), remote.port()),
-                    port,
+                    lease.port(),
                 )
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            shared.sockets.add(socket)
+            shared.add_socket(socket, lease)
         };
         let stream = Self {
             reactor: reactor.clone(),
@@ -384,6 +363,7 @@ impl Drop for TcpStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Shared;
     use smoltcp::{
         iface::{Config, Interface},
         phy::{Loopback, Medium},
@@ -410,6 +390,10 @@ mod tests {
 
     impl TestNetwork {
         fn new() -> Self {
+            Self::with_ports(0, PortRegistry::default())
+        }
+
+        fn with_ports(queue: u32, ports: PortRegistry) -> Self {
             let mut device = Loopback::new(Medium::Ethernet);
             let mut interface = Interface::new(
                 Config::new(EthernetAddress([2, 0, 0, 0, 0, 1]).into()),
@@ -423,7 +407,7 @@ mod tests {
             });
             Self {
                 reactor: ReactorHandle {
-                    shared: Rc::new(RefCell::new(Shared::new(interface))),
+                    shared: Rc::new(RefCell::new(Shared::with_ports(interface, queue, ports))),
                 },
                 device,
                 millis: 0,
@@ -441,6 +425,7 @@ mod tests {
                 &mut self.device,
                 sockets,
             );
+            shared.reap().unwrap();
         }
 
         fn pair(&mut self) -> (TcpStream, TcpStream) {
@@ -494,6 +479,133 @@ mod tests {
             _ => panic!("multi-queue connect must fail before sending a SYN"),
         }
         assert_eq!(network.reactor.socket_count(), 0);
+    }
+
+    #[test]
+    fn shared_registry_excludes_listener_ports_and_retains_cancelled_connects_until_reaped() {
+        let ports = PortRegistry::default();
+        let mut first = TestNetwork::with_ports(7, ports.clone());
+        let second = TestNetwork::with_ports(2, ports);
+        let mut cx = Context::from_waker(Waker::noop());
+        let options = TcpOptions::default();
+        let _first_listener = TcpListener::bind(&first.reactor, 49152, 1, options).unwrap();
+        let _second_listener = TcpListener::bind(&second.reactor, 49152, 1, options).unwrap();
+        let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 8000);
+        let reactor = first.reactor.clone();
+        let mut connect = Box::pin(TcpStream::connect(&reactor, remote, options));
+        assert!(connect.as_mut().poll(&mut cx).is_pending());
+        let port = {
+            let shared = first.reactor.shared.borrow();
+            let port = shared
+                .sockets
+                .iter()
+                .find_map(|(_, socket)| {
+                    let smoltcp::socket::Socket::Tcp(socket) = socket;
+                    socket.local_endpoint().map(|endpoint| endpoint.port)
+                })
+                .unwrap();
+            assert_ne!(port, 49152);
+            port
+        };
+        assert!(matches!(
+            TcpListener::bind(&second.reactor, port, 1, options),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse
+        ));
+        drop(connect);
+        assert!(TcpListener::bind(&second.reactor, port, 1, options).is_err());
+        for _ in 0..20 {
+            if first.reactor.socket_count() == 1 {
+                break;
+            }
+            first.tick();
+        }
+        assert_eq!(first.reactor.socket_count(), 1);
+        TcpListener::bind(&second.reactor, port, 1, options).unwrap();
+    }
+
+    #[test]
+    fn accepted_stream_keeps_listener_reservation_and_time_wait_leaves_a_hold_down() {
+        let ports = PortRegistry::default();
+        let mut network = TestNetwork::with_ports(0, ports.clone());
+        let other = TestNetwork::with_ports(7, ports.clone());
+        let (mut client, mut server) = network.pair();
+        for _ in 0..5 {
+            network.tick();
+        }
+        assert_eq!(network.reactor.socket_count(), 2);
+        let mut cx = Context::from_waker(Waker::noop());
+        let listener_port = client.peer_addr().unwrap().port();
+        assert!(
+            TcpListener::bind(&network.reactor, listener_port, 1, TcpOptions::default(),).is_err()
+        );
+        // A different queue can still join the same passive service.
+        let listener =
+            TcpListener::bind(&other.reactor, listener_port, 1, TcpOptions::default()).unwrap();
+        drop(listener);
+        assert!(matches!(
+            Pin::new(&mut client).poll_close(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        for _ in 0..5 {
+            network.tick();
+        }
+        assert!(matches!(
+            Pin::new(&mut server).poll_close(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        for _ in 0..5 {
+            network.tick();
+        }
+        let port = {
+            let shared = network.reactor.shared.borrow();
+            assert_eq!(
+                shared.sockets.get::<tcp::Socket>(client.handle).state(),
+                State::TimeWait
+            );
+            shared.port_leases[&client.handle].port()
+        };
+        drop(client);
+        drop(server);
+        for _ in 0..5 {
+            network.tick();
+        }
+        assert_eq!(network.reactor.socket_count(), 0);
+        assert!(matches!(
+            TcpListener::bind(&other.reactor, port, 1, TcpOptions::default()),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse
+        ));
+    }
+
+    #[test]
+    fn invalid_connect_and_listener_setup_roll_back_reservations() {
+        let ports = PortRegistry::default();
+        let network = TestNetwork::with_ports(0, ports.clone());
+        let other = TestNetwork::with_ports(7, ports);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut connect = Box::pin(TcpStream::connect(
+            &network.reactor,
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 0),
+            TcpOptions::default(),
+        ));
+        assert!(matches!(
+            connect.as_mut().poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        TcpListener::bind(&other.reactor, 49152, 1, TcpOptions::default()).unwrap();
+        assert!(
+            TcpListener::bind(
+                &network.reactor,
+                8000,
+                1,
+                TcpOptions {
+                    buffer_size: 0,
+                    ..TcpOptions::default()
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(network.reactor.socket_count(), 0);
+        TcpListener::bind(&network.reactor, 8000, 1, TcpOptions::default()).unwrap();
     }
 
     struct WakeCount(AtomicUsize);

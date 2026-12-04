@@ -388,9 +388,15 @@ direction and are individually capped at 1 MiB.
 Dropped streams enter bounded graceful close, while cancelled connects and
 dropped listeners abort. Closed sockets with a pending RST are retained until
 smoltcp submits the reset. A two-second close/reset deadline fails the reactor
-explicitly rather than silently losing ownership. TIME_WAIT sockets are
-reaped early, so full 2-MSL retention and refined per-connection close-timeout
-policy remain production-readiness work.
+explicitly rather than silently losing ownership. Reactor-owned port leases
+remain reserved through socket cleanup. XdpApp shares one port registry across
+workers; low-level groups can share `tcp::PortRegistry` through
+`Reactor::new_with_ports`. Outbound reservations are exclusive per local port;
+listeners can share a port across distinct queues, not with outbound connects.
+TIME_WAIT sockets are reaped early but leave a ten-second port hold-down matching
+smoltcp's current close delay. Keep the registry alive across reactor replacement
+to preserve those holds. Full TIME_WAIT/2-MSL handling and refined per-connection
+close-timeout policy remain production-readiness work.
 
 The application normally drops listeners, closes/drops streams, and waits for
 zero sockets before requesting shutdown. Shutdown with live sockets or a
@@ -520,7 +526,8 @@ The detailed proposal is in [MultiQueue.md](MultiQueue.md). Its sequence is:
 3. Completed for passive TCP: one smoltcp stack/reactor per worker, stable tuple
    ownership on a shared IP/port, bounded ARP-reply fan-out, pause/resume isolation,
    and joined drain/release shutdown. ARP-sharing reactors reject active opens.
-   Next: implement verified reverse steering and nonconflicting local ports.
+   Shared outbound/listener port reservations and lifecycle-owned leases are
+   implemented. Next: implement verified reverse steering before enabling connects.
 4. Pass per-queue raw/TCP, backpressure, neighbor-expiry, failure, and cleanup
    gates against an independent Linux peer. Preserve the single-queue and
    HTTP/1.1 regression cases.
@@ -610,7 +617,8 @@ DPDK-equivalent performance from functional parity.
    queues with private UMEMs, verified steering swaps, and libxdp attachment
    reuse/teardown. Raw worker threads now also pass isolation and failure/cleanup
    gates. Worker-local passive TCP now passes shared-IP/port, flow ownership,
-   ARP-sharing, isolation, and lifecycle tests. Next: active-open steering and
+   ARP-sharing, isolation, and lifecycle tests. Shared port ownership is also
+   implemented. Next: active-open steering and
    the remaining neighbor/control gates in [MultiQueue.md](MultiQueue.md).
 7. After multi-queue acceptance passes: axum routing, followed by HTTP/2 and
    tonic integrations with explicit local-executor compatibility checks.

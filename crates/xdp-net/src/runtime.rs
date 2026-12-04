@@ -2,6 +2,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     future::poll_fn,
     io,
     rc::Rc,
@@ -16,6 +17,10 @@ use smoltcp::{
     time::Instant as StackInstant,
 };
 
+use crate::tcp::{
+    PortRegistry,
+    ports::{PortLease, REUSE_DELAY},
+};
 use crate::{Counters, FrameCounts, POOL_SIZE, RING_SIZE, XdpDevice, arp::ArpStats};
 
 pub(crate) const MAX_SOCKETS: usize = 128;
@@ -30,7 +35,9 @@ pub(crate) struct Shared {
     pub(crate) interface: Interface,
     pub(crate) sockets: SocketSet<'static>,
     pub(crate) started: Instant,
-    pub(crate) next_port: u16,
+    pub(crate) ports: PortRegistry,
+    pub(crate) queue_id: u32,
+    pub(crate) port_leases: HashMap<SocketHandle, Rc<PortLease>>,
     pub(crate) active_open_supported: bool,
     orphans: Vec<Orphan>,
     failure: Option<String>,
@@ -40,12 +47,19 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
     pub(crate) fn new(interface: Interface) -> Self {
+        Self::with_ports(interface, 0, PortRegistry::default())
+    }
+
+    pub(crate) fn with_ports(interface: Interface, queue_id: u32, ports: PortRegistry) -> Self {
         Self {
             interface,
             sockets: SocketSet::new(vec![]),
             started: Instant::now(),
-            next_port: 49152,
+            ports,
+            queue_id,
+            port_leases: HashMap::new(),
             active_open_supported: true,
             orphans: Vec::new(),
             failure: None,
@@ -80,9 +94,10 @@ impl Shared {
 
     pub(crate) fn retire(&mut self, handle: SocketHandle, abort: bool) {
         if self.stopped {
-            self.sockets.remove(handle);
+            self.remove_socket(handle);
             return;
         }
+        self.hold_time_wait_port(handle);
         let socket = self.sockets.get_mut::<tcp::Socket>(handle);
         if abort {
             socket.abort();
@@ -98,29 +113,56 @@ impl Shared {
     pub(crate) fn fail(&mut self, message: String) {
         if self.failure.is_none() {
             self.failure = Some(message);
-            for (_, socket) in self.sockets.iter_mut() {
+            for (handle, socket) in self.sockets.iter_mut() {
                 let smoltcp::socket::Socket::Tcp(socket) = socket;
+                if !matches!(socket.state(), State::Listen | State::Closed)
+                    && let Some(lease) = self.port_leases.get(&handle)
+                {
+                    lease.hold_until(Instant::now() + REUSE_DELAY);
+                }
                 socket.abort();
             }
         }
     }
 
-    fn reap(&mut self) -> Result<()> {
+    pub(crate) fn add_socket(
+        &mut self,
+        socket: tcp::Socket<'static>,
+        lease: Rc<PortLease>,
+    ) -> SocketHandle {
+        let handle = self.sockets.add(socket);
+        self.port_leases.insert(handle, lease);
+        handle
+    }
+
+    fn hold_time_wait_port(&self, handle: SocketHandle) {
+        if self.sockets.get::<tcp::Socket>(handle).state() == State::TimeWait
+            && let Some(lease) = self.port_leases.get(&handle)
+        {
+            lease.hold_until(Instant::now() + REUSE_DELAY);
+        }
+    }
+
+    fn remove_socket(&mut self, handle: SocketHandle) {
+        self.hold_time_wait_port(handle);
+        self.sockets.remove(handle);
+        self.port_leases.remove(&handle);
+    }
+
+    pub(crate) fn reap(&mut self) -> Result<()> {
         let mut expired = false;
-        self.orphans.retain(|orphan| {
+        for index in (0..self.orphans.len()).rev() {
+            let orphan = &self.orphans[index];
             let socket = self.sockets.get_mut::<tcp::Socket>(orphan.handle);
             if socket.state() == State::TimeWait
                 || (socket.state() == State::Closed && socket.remote_endpoint().is_none())
             {
-                self.sockets.remove(orphan.handle);
-                false
-            } else if Instant::now() >= orphan.deadline {
-                expired = true;
-                true
+                let handle = self.orphans.swap_remove(index).handle;
+                self.remove_socket(handle);
             } else {
-                true
+                expired |= Instant::now() >= orphan.deadline;
             }
-        });
+        }
         ensure!(
             !expired,
             "TCP orphan did not finish closing within two seconds"
@@ -180,7 +222,16 @@ impl Reactor {
     /// The interface's timestamp origin should be zero. The reactor uses elapsed
     /// monotonic time from construction and advances timers even without ingress.
     pub fn new(device: XdpDevice, interface: Interface) -> Self {
-        let mut shared = Shared::new(interface);
+        Self::new_with_ports(device, interface, PortRegistry::default())
+    }
+
+    /// Construct a reactor sharing TCP port reservations with other queue workers.
+    ///
+    /// Use one registry for one interface/local IPv4 address, with distinct queue
+    /// IDs. The registry does not configure steering or enable multi-queue connects.
+    /// The optional Tokio application runner supplies a shared registry automatically.
+    pub fn new_with_ports(device: XdpDevice, interface: Interface, ports: PortRegistry) -> Self {
+        let mut shared = Shared::with_ports(interface, device.queue_id(), ports);
         shared.active_open_supported = !device.shares_arp();
         shared.statistics.frames = device.packet_socket().frame_counts();
         Self {
@@ -272,7 +323,7 @@ impl Drop for Reactor {
         shared.stopped = true;
         let orphans = std::mem::take(&mut shared.orphans);
         for orphan in orphans {
-            shared.sockets.remove(orphan.handle);
+            shared.remove_socket(orphan.handle);
         }
     }
 }
