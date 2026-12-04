@@ -1,0 +1,30 @@
+[package]
+name = "xdp-net"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Bounded, owned packet I/O over AF_XDP"
+publish = false
+
+[features]
+tokio = ["dep:tokio"]
+
+[dependencies]
+anyhow.workspace = true
+futures-io.workspace = true
+libc.workspace = true
+libxdp-sys.workspace = true
+rtrb.workspace = true
+smoltcp.workspace = true
+tokio = { workspace = true, optional = true, features = ["sync"] }
+xsk-rs.workspace = true
+
+[dev-dependencies]
+clap.workspace = true
+futures-util.workspace = true
+signal-hook.workspace = true
+tokio.workspace = true
+
+[[example]]
+name = "tcp_echo_server"
+required-features = ["tokio"]

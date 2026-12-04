@@ -1,0 +1,655 @@
+//! Queue-local AF_XDP copy-mode packet I/O with bounded frame ownership.
+//!
+//! These sockets install libxdp's redirect program. Use dedicated test interfaces,
+//! not interfaces carrying the host's network connection.
+
+#[cfg(feature = "tokio")]
+pub mod app;
+pub mod arp;
+mod device;
+pub mod runtime;
+pub mod tcp;
+
+#[cfg(feature = "tokio")]
+pub use app::{ShutdownHandle, WorkerContext, XdpApp};
+pub use device::XdpDevice;
+
+use std::{collections::VecDeque, ffi::CString, io};
+
+use anyhow::{Context, Result, ensure};
+use xsk_rs::{
+    CompQueue, FillQueue, FrameDesc, RxQueue, Socket, TxQueue, Umem,
+    config::{BindFlags, SocketConfig, UmemConfig, XdpFlags},
+    umem::frame::{Data, DataMut},
+};
+
+pub use xsk_rs::socket::XdpStatistics;
+
+/// Number of frames in each of the disjoint RX and TX pools.
+pub const POOL_SIZE: usize = 32;
+/// Size of each kernel ring, deliberately smaller than the frame pools.
+pub const RING_SIZE: usize = 16;
+/// Maximum untagged Ethernet frame length, excluding FCS.
+pub const MAX_PACKET_SIZE: usize = 1514;
+
+/// Explicit XDP attachment mode. Neither variant permits automatic fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XdpMode {
+    Generic,
+    Native,
+}
+
+impl XdpMode {
+    fn flags(self) -> XdpFlags {
+        match self {
+            Self::Generic => XdpFlags::XDP_FLAGS_SKB_MODE,
+            Self::Native => XdpFlags::XDP_FLAGS_DRV_MODE,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Generic => Self::Native,
+            Self::Native => Self::Generic,
+        }
+    }
+}
+
+fn program_id(ifindex: u32, mode: XdpMode) -> Result<u32> {
+    let mut id = 0;
+    // SAFETY: id is writable for this synchronous query; no program is modified.
+    let result = unsafe {
+        libxdp_sys::bpf_xdp_query_id(ifindex.try_into()?, mode.flags().bits() as i32, &mut id)
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(-result)).context("query XDP attachment");
+    }
+    Ok(id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    RxRefill,
+    RxKernel,
+    RxReady,
+    RxBorrowed,
+    TxFree,
+    TxReserved,
+    TxPending,
+    TxKernel,
+}
+
+/// Ownership accounting, including frames whose completions are not yet consumed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameCounts {
+    pub rx_refill: usize,
+    pub rx_kernel: usize,
+    pub rx_ready: usize,
+    pub rx_borrowed: usize,
+    pub tx_free: usize,
+    pub tx_reserved: usize,
+    pub tx_pending: usize,
+    pub tx_in_flight: usize,
+}
+
+/// Cumulative application-side queue activity.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counters {
+    pub tx_queued: u64,
+    pub tx_submitted: u64,
+    pub tx_completed: u64,
+    pub rx_received: u64,
+}
+
+struct Pool {
+    states: [State; POOL_SIZE * 2],
+    frame_size: usize,
+    rx_refill: Vec<usize>,
+    rx_ready: VecDeque<usize>,
+    tx_free: Vec<usize>,
+    tx_pending: VecDeque<usize>,
+}
+
+impl Pool {
+    fn new(frame_size: usize) -> Self {
+        let mut states = [State::RxRefill; POOL_SIZE * 2];
+        states[POOL_SIZE..].fill(State::TxFree);
+        Self {
+            states,
+            frame_size,
+            rx_refill: (0..POOL_SIZE).collect(),
+            rx_ready: VecDeque::with_capacity(POOL_SIZE),
+            tx_free: (POOL_SIZE..POOL_SIZE * 2).collect(),
+            tx_pending: VecDeque::with_capacity(POOL_SIZE),
+        }
+    }
+
+    fn claim(
+        &mut self,
+        addr: usize,
+        length: usize,
+        options: u32,
+        from: State,
+        to: State,
+    ) -> Result<usize> {
+        ensure!(
+            options == 0,
+            "multi-buffer/unknown descriptor options: {options:#x}"
+        );
+        ensure!(
+            addr < self.states.len() * self.frame_size,
+            "descriptor address {addr} is outside this UMEM"
+        );
+        ensure!(
+            length <= MAX_PACKET_SIZE && length <= self.frame_size - addr % self.frame_size,
+            "descriptor length {length} crosses a frame boundary or exceeds the Ethernet limit"
+        );
+        let index = addr / self.frame_size;
+        ensure!(
+            self.states[index] == from,
+            "unexpected ownership for frame {index}: {:?}, expected {from:?}",
+            self.states[index]
+        );
+        self.states[index] = to;
+        Ok(index)
+    }
+
+    fn reserve_pair(&mut self) -> Option<(usize, usize)> {
+        let (&rx_index, &tx_index) = (self.rx_ready.front()?, self.tx_free.last()?);
+        self.rx_ready.pop_front();
+        self.tx_free.pop();
+        self.states[rx_index] = State::RxBorrowed;
+        self.states[tx_index] = State::TxReserved;
+        Some((rx_index, tx_index))
+    }
+
+    fn counts(&self) -> FrameCounts {
+        let mut counts = FrameCounts::default();
+        for state in &self.states {
+            match state {
+                State::RxRefill => counts.rx_refill += 1,
+                State::RxKernel => counts.rx_kernel += 1,
+                State::RxReady => counts.rx_ready += 1,
+                State::RxBorrowed => counts.rx_borrowed += 1,
+                State::TxFree => counts.tx_free += 1,
+                State::TxReserved => counts.tx_reserved += 1,
+                State::TxPending => counts.tx_pending += 1,
+                State::TxKernel => counts.tx_in_flight += 1,
+            }
+        }
+        counts
+    }
+}
+
+struct RxLease<'a> {
+    index: usize,
+    state: &'a mut State,
+    refill: &'a mut Vec<usize>,
+}
+
+impl Drop for RxLease<'_> {
+    fn drop(&mut self) {
+        *self.state = State::RxRefill;
+        self.refill.push(self.index);
+    }
+}
+
+/// An exclusively borrowed received packet, recycled on drop, including unwinding.
+///
+/// The bytes cannot outlive this token. Holding it also prevents advancing or
+/// dropping its socket, so the kernel cannot regain ownership while it is read.
+pub struct ReceivedFrame<'a> {
+    data: Data<'a>,
+    _lease: RxLease<'a>,
+}
+
+impl ReceivedFrame<'_> {
+    /// Borrow the received Ethernet bytes without copying.
+    pub fn bytes(&self) -> &[u8] {
+        self.data.contents()
+    }
+}
+
+struct TxLease<'a> {
+    index: usize,
+    state: &'a mut State,
+    free: &'a mut Vec<usize>,
+    pending: &'a mut VecDeque<usize>,
+    queued: &'a mut u64,
+    committed: bool,
+}
+
+impl TxLease<'_> {
+    fn commit(&mut self) {
+        *self.state = State::TxPending;
+        self.pending.push_back(self.index);
+        *self.queued += 1;
+        self.committed = true;
+    }
+}
+
+impl Drop for TxLease<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            *self.state = State::TxFree;
+            self.free.push(self.index);
+        }
+    }
+}
+
+/// A reserved TX buffer and pending-queue slot. Unused tokens return both on drop.
+pub struct TransmitFrame<'a> {
+    data: DataMut<'a>,
+    lease: TxLease<'a>,
+}
+
+impl TransmitFrame<'_> {
+    /// Fill and commit a packet without an intermediate allocation or copy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `length` is outside the advertised Ethernet frame limits.
+    /// If `fill` panics, the reserved frame is returned without submitting it.
+    pub fn write<R>(mut self, length: usize, fill: impl FnOnce(&mut [u8]) -> R) -> R {
+        assert!(
+            (14..=MAX_PACKET_SIZE).contains(&length),
+            "TX token length must fit the advertised Ethernet frame limits"
+        );
+        self.data.cursor().set_pos(length);
+        let result = fill(self.data.contents_mut());
+        self.lease.commit();
+        result
+    }
+}
+
+/// One queue-bound AF_XDP socket with separate fixed-capacity RX/TX frame pools.
+///
+/// Call [`Self::progress`] repeatedly to submit pending packets, reclaim TX
+/// completions, receive descriptors, and replenish RX buffers. No method blocks
+/// waiting for packets. Packet processing does not allocate after construction.
+pub struct PacketSocket {
+    umem: Umem,
+    tx: TxQueue,
+    rx: RxQueue,
+    fill: FillQueue,
+    completion: CompQueue,
+    descriptors: Vec<FrameDesc>,
+    pool: Pool,
+    counters: Counters,
+    stopped: bool,
+}
+
+impl PacketSocket {
+    /// Attach generic XDP and bind in copy mode. Never replaces an existing program.
+    ///
+    /// Requires suitable network/BPF privileges. Do not use on active host interfaces:
+    /// libxdp's default program redirects their queue-zero ingress into this socket.
+    pub fn open(interface: &str) -> Result<Self> {
+        Self::open_on_queue(interface, 0, XdpMode::Generic)
+    }
+
+    /// Bind an explicit queue in copy mode, reusing libxdp's redirect program.
+    ///
+    /// Only use dedicated interfaces. An existing attachment in the other mode
+    /// is rejected; queue and mode failures never fall back to another selection.
+    pub fn open_on_queue(interface: &str, queue_id: u32, mode: XdpMode) -> Result<Self> {
+        let c_name = CString::new(interface).context("invalid interface name")?;
+        // SAFETY: c_name is a valid NUL-terminated interface name.
+        let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if ifindex == 0 {
+            return Err(io::Error::last_os_error()).context("look up interface");
+        }
+        ensure!(
+            program_id(ifindex, mode.other())? == 0,
+            "interface {interface} already has an XDP attachment in a different mode"
+        );
+        let name = interface.parse().context("invalid interface name")?;
+        let ring_size = u32::try_from(RING_SIZE)?.try_into()?;
+        let umem_config = UmemConfig::builder()
+            .fill_queue_size(ring_size)
+            .comp_queue_size(ring_size)
+            .build()?;
+        let socket_config = SocketConfig::builder()
+            .rx_queue_size(ring_size)
+            .tx_queue_size(ring_size)
+            .xdp_flags(mode.flags() | XdpFlags::XDP_FLAGS_UPDATE_IF_NOEXIST)
+            .bind_flags(BindFlags::XDP_COPY | BindFlags::XDP_USE_NEED_WAKEUP)
+            .build();
+        let (umem, descriptors) = Umem::new(
+            umem_config,
+            u32::try_from(POOL_SIZE * 2)?.try_into()?,
+            false,
+        )
+        .context("create UMEM (run the binary with sudo, not cargo)")?;
+        // SAFETY: this UMEM is fresh and is never shared with another socket.
+        let (tx, rx, queues) = unsafe { Socket::new(socket_config, &umem, &name, queue_id) }
+            .with_context(|| {
+                format!("bind AF_XDP socket to {interface} queue {queue_id} in {mode:?} mode")
+            })?;
+        ensure!(
+            program_id(ifindex, mode)? != 0,
+            "requested {mode:?} XDP attachment is missing on {interface}"
+        );
+        let (fill, completion) = queues.context("fill/completion queues missing")?;
+        let mut socket = Self {
+            umem,
+            tx,
+            rx,
+            fill,
+            completion,
+            descriptors,
+            pool: Pool::new(umem_config.frame_size().get() as usize),
+            counters: Counters::default(),
+            stopped: false,
+        };
+        socket.progress()?;
+        Ok(socket)
+    }
+
+    /// Copy a packet into a free TX frame and queue it for submission.
+    ///
+    /// `false` means bounded backpressure: no frame was queued. Completion draining
+    /// occurs only in [`Self::progress`], never implicitly here.
+    pub fn try_send(&mut self, packet: &[u8]) -> Result<bool> {
+        ensure!(!self.stopped, "socket stopped after an earlier I/O error");
+        ensure!(
+            (14..=MAX_PACKET_SIZE).contains(&packet.len()),
+            "Ethernet packet length must be between 14 and {MAX_PACKET_SIZE}"
+        );
+        let Some(frame) = self.transmit()? else {
+            return Ok(false);
+        };
+        frame.write(packet.len(), |buffer| buffer.copy_from_slice(packet));
+        Ok(true)
+    }
+
+    /// Reserve a TX token, or return `None` when all TX frames are owned elsewhere.
+    pub fn transmit(&mut self) -> Result<Option<TransmitFrame<'_>>> {
+        ensure!(!self.stopped, "socket stopped after an earlier I/O error");
+        let Some(index) = self.pool.tx_free.pop() else {
+            return Ok(None);
+        };
+        self.pool.states[index] = State::TxReserved;
+        // SAFETY: the reserved frame is TX-only and no longer in the free pool.
+        let data = unsafe { self.umem.data_mut(&mut self.descriptors[index]) };
+        Ok(Some(TransmitFrame {
+            data,
+            lease: TxLease {
+                index,
+                state: &mut self.pool.states[index],
+                free: &mut self.pool.tx_free,
+                pending: &mut self.pool.tx_pending,
+                queued: &mut self.counters.tx_queued,
+                committed: false,
+            },
+        }))
+    }
+
+    fn receive_pair(&mut self) -> Result<Option<(ReceivedFrame<'_>, TransmitFrame<'_>)>> {
+        ensure!(!self.stopped, "socket stopped after an earlier I/O error");
+        let Some((rx_index, tx_index)) = self.pool.reserve_pair() else {
+            return Ok(None);
+        };
+        let (rx_states, tx_states) = self.pool.states.split_at_mut(POOL_SIZE);
+        let (rx_descs, tx_descs) = self.descriptors.split_at_mut(POOL_SIZE);
+        // SAFETY: RX is validated and userspace-owned; TX is reserved. The pools are disjoint.
+        let (rx_data, tx_data) = unsafe {
+            (
+                self.umem.data(&rx_descs[rx_index]),
+                self.umem.data_mut(&mut tx_descs[tx_index - POOL_SIZE]),
+            )
+        };
+        Ok(Some((
+            ReceivedFrame {
+                data: rx_data,
+                _lease: RxLease {
+                    index: rx_index,
+                    state: &mut rx_states[rx_index],
+                    refill: &mut self.pool.rx_refill,
+                },
+            },
+            TransmitFrame {
+                data: tx_data,
+                lease: TxLease {
+                    index: tx_index,
+                    state: &mut tx_states[tx_index - POOL_SIZE],
+                    free: &mut self.pool.tx_free,
+                    pending: &mut self.pool.tx_pending,
+                    queued: &mut self.counters.tx_queued,
+                    committed: false,
+                },
+            },
+        )))
+    }
+
+    /// Borrow the next received packet. Dropping the token makes it refillable.
+    pub fn receive(&mut self) -> Result<Option<ReceivedFrame<'_>>> {
+        ensure!(!self.stopped, "socket stopped after an earlier I/O error");
+        let Some(index) = self.pool.rx_ready.pop_front() else {
+            return Ok(None);
+        };
+        self.pool.states[index] = State::RxBorrowed;
+        // SAFETY: progress validated this RX descriptor, and its frame is userspace-owned.
+        let data = unsafe { self.umem.data(&self.descriptors[index]) };
+        Ok(Some(ReceivedFrame {
+            data,
+            _lease: RxLease {
+                index,
+                state: &mut self.pool.states[index],
+                refill: &mut self.pool.rx_refill,
+            },
+        }))
+    }
+
+    /// Perform one bounded, nonblocking round of queue maintenance.
+    ///
+    /// On error the socket is stopped; dropping it releases its resources. In
+    /// particular, a failed wakeup never returns already-submitted frames to TX free.
+    pub fn progress(&mut self) -> Result<()> {
+        ensure!(!self.stopped, "socket stopped after an earlier I/O error");
+        if let Err(error) = self.progress_inner() {
+            self.stopped = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn progress_inner(&mut self) -> Result<()> {
+        let mut scratch = [self.descriptors[0]; RING_SIZE];
+        // SAFETY: scratch describes this UMEM; consumption only overwrites descriptors.
+        let completed = unsafe { self.completion.consume(&mut scratch) };
+        for desc in &scratch[..completed] {
+            let index = self
+                .pool
+                .claim(desc.addr(), 0, 0, State::TxKernel, State::TxFree)?;
+            self.pool.tx_free.push(index);
+            self.counters.tx_completed += 1;
+        }
+
+        while let Some(&index) = self.pool.rx_refill.last() {
+            // SAFETY: this frame is RX-only and is not borrowed or submitted elsewhere.
+            if unsafe { self.fill.produce_one(&self.descriptors[index]) } == 0 {
+                break;
+            }
+            self.pool.rx_refill.pop();
+            self.pool.states[index] = State::RxKernel;
+        }
+        if self.fill.needs_wakeup() {
+            self.rx.poll(0).context("wake RX socket")?;
+        }
+
+        while let Some(&index) = self.pool.tx_pending.front() {
+            // SAFETY: this frame is exclusively owned by the pending TX queue.
+            if unsafe { self.tx.produce_one(&self.descriptors[index]) } == 0 {
+                break;
+            }
+            self.pool.tx_pending.pop_front();
+            self.pool.states[index] = State::TxKernel;
+            self.counters.tx_submitted += 1;
+        }
+        if self.tx.needs_wakeup() {
+            self.tx.wakeup().context("wake TX socket")?;
+        }
+
+        // SAFETY: scratch belongs to this socket's UMEM; only returned descriptors are used.
+        let received = unsafe { self.rx.consume(&mut scratch) };
+        for desc in &scratch[..received] {
+            let index = self.pool.claim(
+                desc.addr(),
+                desc.lengths().data(),
+                desc.options(),
+                State::RxKernel,
+                State::RxReady,
+            )?;
+            self.descriptors[index] = *desc;
+            self.pool.rx_ready.push_back(index);
+            self.counters.rx_received += 1;
+        }
+        Ok(())
+    }
+
+    /// Inspect ownership without exposing raw descriptors.
+    pub fn frame_counts(&self) -> FrameCounts {
+        self.pool.counts()
+    }
+
+    /// Inspect cumulative application-side activity.
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+
+    /// Read kernel drop, ring-pressure, and invalid-descriptor counters.
+    pub fn kernel_statistics(&self) -> Result<XdpStatistics> {
+        self.rx
+            .fd()
+            .xdp_statistics()
+            .context("read AF_XDP statistics")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptors_cannot_cross_pools_or_be_completed_twice() {
+        let mut pool = Pool::new(4096);
+        let tx_addr = POOL_SIZE * 4096 + 256;
+        assert!(
+            pool.claim(tx_addr, 60, 0, State::RxKernel, State::RxReady)
+                .is_err()
+        );
+        pool.states[POOL_SIZE] = State::TxKernel;
+        pool.claim(tx_addr, 0, 0, State::TxKernel, State::TxFree)
+            .unwrap();
+        assert!(
+            pool.claim(tx_addr, 0, 0, State::TxKernel, State::TxFree)
+                .is_err()
+        );
+        assert!(
+            pool.claim(256, 0, 0, State::TxKernel, State::TxFree)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_rx_descriptors_do_not_transfer_ownership() {
+        let mut pool = Pool::new(4096);
+        pool.states[0] = State::RxKernel;
+        for (addr, length, options) in [
+            (POOL_SIZE * 2 * 4096, 60, 0),
+            (4090, 60, 0),
+            (256, MAX_PACKET_SIZE + 1, 0),
+            (256, 60, 1),
+        ] {
+            assert!(
+                pool.claim(addr, length, options, State::RxKernel, State::RxReady)
+                    .is_err()
+            );
+            assert_eq!(pool.states[0], State::RxKernel);
+        }
+    }
+
+    #[test]
+    fn abandoned_rx_lease_is_recycled_even_on_unwind() {
+        let mut pool = Pool::new(4096);
+        pool.rx_refill.pop();
+        pool.states[POOL_SIZE - 1] = State::RxBorrowed;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lease = RxLease {
+                index: POOL_SIZE - 1,
+                state: &mut pool.states[POOL_SIZE - 1],
+                refill: &mut pool.rx_refill,
+            };
+            panic!("simulated packet processing failure");
+        }));
+        assert!(result.is_err());
+        assert_eq!(pool.counts().rx_refill, POOL_SIZE);
+        assert_eq!(pool.rx_refill.len(), POOL_SIZE);
+    }
+
+    #[test]
+    fn tx_reservation_unwind_does_not_queue_or_lose_the_frame() {
+        let mut pool = Pool::new(4096);
+        let index = pool.tx_free.pop().unwrap();
+        pool.states[index] = State::TxReserved;
+        let mut queued = 0;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lease = TxLease {
+                index,
+                state: &mut pool.states[index],
+                free: &mut pool.tx_free,
+                pending: &mut pool.tx_pending,
+                queued: &mut queued,
+                committed: false,
+            };
+            panic!("simulated packet construction failure");
+        }));
+        assert!(result.is_err());
+        assert_eq!(pool.counts().tx_free, POOL_SIZE);
+        assert_eq!(pool.tx_free.len(), POOL_SIZE);
+        assert!(pool.tx_pending.is_empty());
+        assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn committed_tx_reservation_is_not_returned_to_the_free_pool() {
+        let mut pool = Pool::new(4096);
+        let index = pool.tx_free.pop().unwrap();
+        pool.states[index] = State::TxReserved;
+        let mut queued = 0;
+        {
+            let mut lease = TxLease {
+                index,
+                state: &mut pool.states[index],
+                free: &mut pool.tx_free,
+                pending: &mut pool.tx_pending,
+                queued: &mut queued,
+                committed: false,
+            };
+            lease.commit();
+        }
+        assert_eq!(pool.counts().tx_free, POOL_SIZE - 1);
+        assert_eq!(pool.tx_pending.pop_front(), Some(index));
+        assert_eq!(pool.states[index], State::TxPending);
+        assert_eq!(queued, 1);
+    }
+
+    #[test]
+    fn paired_receive_preserves_rx_until_a_reply_buffer_is_available() {
+        let mut pool = Pool::new(4096);
+        pool.rx_refill.retain(|index| *index != 0);
+        pool.states[0] = State::RxReady;
+        pool.rx_ready.push_back(0);
+        let free = std::mem::take(&mut pool.tx_free);
+        pool.states[POOL_SIZE..].fill(State::TxKernel);
+        assert_eq!(pool.reserve_pair(), None);
+        assert_eq!(pool.rx_ready.front(), Some(&0));
+        assert_eq!(pool.states[0], State::RxReady);
+        pool.tx_free.push(free[0]);
+        pool.states[free[0]] = State::TxFree;
+        assert_eq!(pool.reserve_pair(), Some((0, free[0])));
+        assert_eq!(pool.states[0], State::RxBorrowed);
+        assert_eq!(pool.states[free[0]], State::TxReserved);
+    }
+}

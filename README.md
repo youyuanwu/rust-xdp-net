@@ -1,0 +1,512 @@
+# rust-xdp-net
+
+Linux AF_XDP packet I/O and thread-local async TCP using
+[xsk-rs](https://github.com/DouglasGray/xsk-rs), libxdp, and smoltcp.
+Tokio LocalSet and hyper HTTP/1.1 interoperability are verified.
+Two-queue raw delivery and worker-local passive TCP are verified, including
+shared-IP/port flow ownership and bounded ARP-reply sharing.
+Axum, HTTP/2, and tonic follow only after per-queue
+ownership, flow steering, and ARP/neighbor handling are verified.
+See the [design](docs/Design.md) for the architecture and the dedicated
+[multi-queue design](docs/MultiQueue.md) for the next milestone.
+The [ARP design](docs/ARP.md) describes bounded reply sharing and neighbor-cache
+ownership.
+
+## Workspace
+
+| Crate | Purpose |
+| --- | --- |
+| `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP, optional Tokio application runner |
+| `xdp-net-test` | Test-support library plus raw, TCP, and HTTP/1.1 integration tests |
+| `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
+
+Integration tests run Rust code in-process with typed readiness/shutdown
+channels and reports. Packet and async TCP helpers are
+modules in the `xdp-net-test` library under `src/`, not separate crates or CLI
+binaries. Scenario steps and assertions live in modules under `tests/networking/` as
+ordinary Rust tests, with TCP scenario bodies directly in the async test module
+and helpers only for reused setup. There are no test-generation macros or
+scenario dispatchers. A small `main.rs` includes the modules as one
+`networking` test binary. Tests reuse the library's topology,
+server, capture, and peer helpers, which call `xdp-net` directly and do not
+require Python or stdin/stdout control plumbing.
+
+## Prerequisites
+
+- Linux with BPF, AF_XDP, veth, and network namespace support.
+- Rust supporting edition 2024, rustfmt, and Clippy.
+- [cargo-nextest](https://nexte.st/docs/installation/) on the build and run
+  machines; using the same version is recommended.
+- Base network tests: `sudo`, `ip` (iproute2), and `timeout` (coreutils).
+  TCP cases additionally need `ethtool`; impairment cases need `tc`.
+- Native build dependencies. On Ubuntu/Debian:
+
+  ```sh
+  sudo -A apt-get install build-essential pkg-config clang libclang-dev libelf-dev zlib1g-dev
+  ```
+
+The crate builds vendored libxdp/libbpf; system libxdp is not required.
+
+## Application runner
+
+Enable the optional `xdp-net/tokio` feature for
+[`XdpApp`](crates/xdp-net/src/app.rs). It owns queue threads, devices, smoltcp
+interfaces, reactors, Tokio runtimes/LocalSets, and bounded ARP sharing.
+Your callback chooses the listeners, clients, and local tasks to run:
+
+```rust
+let app = XdpApp::new("server0", "192.0.2.2/24".parse().expect("valid CIDR"))
+    .queues([0, 1])
+    .mode(XdpMode::Native);
+let shutdown = app.shutdown_handle();
+
+app.run(|worker| async move {
+    // Called once per queue. This is your application function.
+    my_application(worker).await
+})?;
+```
+
+`WorkerContext` exposes `queue_id`, a local `reactor` handle for the existing
+`TcpListener::bind`/`TcpStream::connect` APIs, and a shared `shutdown` handle.
+The factory is `Send + Sync`, but its future and TCP sockets need not be `Send`.
+`spawn_local` is available. The runner is not tied to an echo protocol, one
+listener, or a framework.
+
+`run` blocks until all callbacks finish, shutdown is requested, or a worker
+fails. A completed callback leaves its reactor alive until group shutdown,
+including queue zero's ARP owner. All stacks are prepared before callbacks
+start; readiness of application listeners is up to the application. Normal
+callback completion allows up to three seconds for sockets to close; await
+application tasks before returning. External `shutdown.request()` cancels
+unfinished callbacks, aborts sockets, and cancels remaining local tasks.
+`shutdown.cancelled().await` observes requests, including earlier requests,
+but does not guarantee time for asynchronous cleanup after notification.
+Errors/panics stop the group and preserve the queue/cause.
+Successful worker teardown checks zero live sockets, RX/TX ownership
+conservation, complete TX reclamation, and no kernel invalid descriptors.
+
+The runner installs no signal handlers, parses no arguments, and configures no
+RSS/TC rules or gateway. It inherits the calling thread's network namespace;
+MAC lookup uses the kernel namespace, not a possibly unrelated sysfs mount.
+A five-second startup acknowledgment deadline bounds readiness waits.
+After shutdown, a five-second join deadline aborts rather than detaching a
+stuck worker, including one blocked by application code. Normal device release
+waits for all reactors to stop. Single-queue clients work; multi-queue active
+connects still return `Unsupported` pending port ownership/reverse steering.
+The core device/reactor/TCP APIs remain usable without Tokio.
+
+## Minimal TCP echo example
+
+[tcp_echo.rs](crates/xdp-net/examples/tcp_echo.rs) shows the lower-level API without
+`XdpApp`, Clap, worker threads, or signal handling. It directly configures
+`XdpDevice` and smoltcp, then drives the reactor and one echo connection together
+on a current-thread Tokio runtime. It exits after client EOF and socket cleanup.
+
+```sh
+cargo build -p xdp-net --example tcp_echo --locked --jobs 1
+sudo -A target/debug/examples/tcp_echo server0
+```
+
+This example needs no optional `xdp-net/tokio` runner feature; Tokio is an
+example dev dependency. It uses queue 0, generic XDP/copy mode, and the fixed
+userspace address `192.0.2.2/24`, port 8000. Use a dedicated interface, never
+the host uplink, and do not assign the service IP to Linux. From a directly
+connected Linux peer at `192.0.2.1/24`:
+
+```sh
+printf 'hello\n' | nc -N 192.0.2.2 8000
+```
+
+For veth, disable TX checksum, TSO, GSO, and GRO offloads on both endpoints.
+
+## Configurable TCP echo server
+
+[tcp_echo_server.rs](crates/xdp-net/examples/tcp_echo_server.rs) uses Clap for its interface,
+queue IDs, XDP mode, IPv4 CIDR, and TCP port. It serves concurrent connections
+until Ctrl+C or SIGTERM, with one owning thread, current-thread Tokio runtime,
+reactor, and listener per queue. Each uses the same service MAC/IP/port;
+streams stay thread-local.
+
+```sh
+cargo build -p xdp-net --example tcp_echo_server --features tokio --locked --jobs 1
+target/debug/examples/tcp_echo_server --help
+
+# Default: queue 0, generic XDP, 192.0.2.2/24, port 8000.
+sudo -A target/debug/examples/tcp_echo_server server0
+
+# Alternatively, use two queues with native XDP and an explicit address/port.
+sudo -A target/debug/examples/tcp_echo_server server0 \
+  --queues 0,1 --mode native --address 192.0.2.2/24 --port 8000
+```
+
+Use a **dedicated** interface in place of `server0`, never the host's uplink.
+The example reads its MAC and assigns the service address only in smoltcp; do
+not assign it to Linux. Peers must be directly connected; the example does not
+configure a gateway. With the default address/port, a peer using `192.0.2.1/24`
+can connect:
+
+```sh
+printf 'hello\n' | nc -N 192.0.2.2 8000
+```
+
+For veth, disable TX checksum, TSO, GSO, and GRO offloads on both test endpoints,
+as the integration harness does. Both XDP modes force AF_XDP copy mode; neither
+falls back to the other.
+
+For multiple queues, IDs must be unique and include queue 0. Preconfigure stable
+per-flow steering/RSS and **all network ARP to queue 0**; the example does not
+install steering rules or infer the NIC's RSS policy. Use native mode for the
+verified multi-queue veth setup. Queue 0 distributes replies over the existing
+bounded SPSC rings. See the [multi-queue design](docs/MultiQueue.md) and
+[ARP design](docs/ARP.md) for the required deployment contract.
+
+Each worker permits up to 32 echo tasks with an eight-socket listener backlog,
+bounded by active/closing socket capacity. Normal client EOF closes the echoed
+write half. On server shutdown, remaining tasks are explicitly cancelled,
+connections are aborted, TX is drained, and workers are joined; it is not a
+graceful application-drain protocol. The runner handles worker/ARP lifetime and
+startup rollback; the example keeps only CLI parsing, process signal handling,
+and echo logic. Each callback announces its listener's readiness. The runner
+still busy-polls and does not establish production NIC ownership or performance.
+
+## Passive ARP queue observer
+
+[arp_rx_queues.rs](crates/xdp-net/examples/arp_rx_queues.rs) observes the kernel's
+recorded RX queue for inbound ARP, without attaching XDP, changing steering, or
+sending packets:
+
+```sh
+cargo build -p xdp-net --example arp_rx_queues --locked --jobs 1
+sudo -A target/debug/examples/arp_rx_queues 15 eth0 ens1
+```
+
+Replace interface names as needed. Socket-local filters exclude outgoing ARP;
+`Unrecorded` means missing queue metadata, **not queue zero**. No traffic,
+unavailable queue metadata, or capture loss cannot establish placement.
+This observes the skb receive path, not packets consumed earlier by native XDP.
+See the [ARP design](docs/ARP.md#observing-queue-placement) for limitations.
+
+## Build once, run the archive
+
+Run these commands as your normal user:
+
+```sh
+# Build the Rust runner and create target/network-tests.tar.zst.
+cargo run --package xtask --locked --jobs 1 -- archive
+
+# Execute the archived tests without rebuilding anything.
+target/debug/xtask run
+```
+
+The archive is the stable-named deliverable: it contains the integration-test
+executable, nextest metadata, and associated build artifacts. Re-run it without
+Cargo or rustc by invoking the already-built `xtask` binary. Rebuild the archive
+after changing test/library code; `run` deliberately does not rebuild or refresh it.
+
+`xtask run` checks only whether it is already root: if so it runs directly;
+otherwise it uses `sudo -A` for the archive supervisor and nextest, never
+for Cargo. Missing tools or kernel capabilities fail the affected tests with
+their normal diagnostics; there is no separate requirements preflight.
+Nextest runs integration tests serially using
+[the integration profile](.config/nextest.toml), with no retries.
+The `networking` target requires the explicit `integration` Cargo feature,
+which archive creation enables. Ordinary `cargo test` runs only unprivileged
+tests; the privileged cases have no `#[ignore]` markers.
+
+Filter and list cases using nextest filtersets:
+
+```sh
+target/debug/xtask run --list
+target/debug/xtask run 'test(raw::)'
+target/debug/xtask run 'test(multi_queue::)'
+target/debug/xtask run 'test(async_tcp::)'
+target/debug/xtask run 'test(cancelled) or test(reset)'
+```
+
+Listing does not require sudo. A run matching no tests fails rather than
+reporting success.
+
+### Native nextest commands
+
+The archive can also be created or inspected without the convenience runner:
+
+```sh
+cargo nextest archive -p xdp-net-test --test networking --features integration --locked \
+  --build-jobs 1 --archive-file target/network-tests.tar.zst
+cargo nextest list --archive-file target/network-tests.tar.zst
+```
+
+The underlying execution command is:
+
+```sh
+sudo -A /absolute/path/to/cargo-nextest nextest run \
+  --archive-file target/network-tests.tar.zst \
+  --profile integration --no-tests fail
+```
+
+Use the supervised `xtask run` normally: it additionally removes run-owned
+namespaces after interrupted or terminated test processes, whose Rust
+destructors cannot run. Native nextest execution has only ordinary RAII
+cleanup; it can require manual namespace cleanup
+after process termination.
+
+Nextest itself must be installed when running an archive, but Cargo is not
+required for archive execution. For another compatible machine, transfer the
+archive, nextest, and the same project sources, install native runtime/network
+prerequisites, and use nextest's `--workspace-remap` if the checkout moved.
+Archives are platform-specific, not universally portable executables.
+
+## What the tests verify
+
+All 32 cases are defined in
+[the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
+Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
+namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
+independent Linux kernel peer:
+
+```text
+Linux TCP/IP, 192.0.2.1/24 <-- veth --> XdpDevice + smoltcp, 192.0.2.2/24
+```
+
+The server IP is never assigned to the kernel. Server code runs on a dedicated
+Rust thread inside its namespace, not as an external diagnostic process.
+The test thread enters the client namespace and restores its original
+namespace on cleanup.
+
+### General application runner: 6 cases
+
+- Server callbacks with a completed queue-zero application while its reactor
+  still serves ARP needed by queue one's exact 1 MiB echo.
+- A single-queue client callback actively connects to Linux and echoes 1 MiB.
+- Explicit shutdown cancels pending callbacks and unjoined local tasks.
+- Startup rollback prevents every callback if the first or a later queue cannot bind.
+- Errors and panics in either callback stop all workers and retain the queue/cause.
+- A Linux-peer controller panic after traffic on both queues still stops and
+  joins the application through the shared `Network::with_app` helper.
+
+### Raw packets: 1 case
+
+- Bidirectional pressure and 10,000 frames per direction: 2,500 each of 60,
+  128, 512, and 1514 bytes. Verify all bytes, per-run identifiers, sequences,
+  duplicates, and final ownership accounting.
+- Exhaust 32-frame RX/TX pools with 16-entry rings, pause receiver
+  consumption, then recover without premature reuse or kernel drops.
+
+The loss-free duplex phase uses an eight-frame outstanding window; pressure
+tests do not send beyond RX capacity. These are not arbitrary-overload
+loss-free guarantees.
+
+### Multi-queue raw packets and workers: 4 cases
+
+- Two explicit RX queues on an isolated veth, each with a separate AF_XDP socket
+  and UMEM, using native veth XDP and forced copy mode.
+- Linux-peer `multiq`/`skbedit queue_mapping` steering, with readback and exact
+  filter-counter deltas. Verify 10,000 frames per queue across all four sizes,
+  exact replies, TX completions, and final ownership; then swap the tagged
+  streams between queues and verify delivery changes.
+- Reuse the same attached program across both sockets. Close the original
+  socket, verify the survivor still transfers, reopen the queue, and test the
+  other teardown order. The final socket must leave no XDP attachment.
+- Reject unavailable/duplicate queues and a conflicting requested XDP mode
+  without breaking the remaining sockets.
+
+Two cases poll both sockets on one thread. Two additional cases
+construct and drive each socket/UMEM on its own worker, verify 10,000 exact
+frames per worker, and exercise acknowledged pause/resume with queued RX:
+one worker completes 10,000 transfers while the paused worker consumes none,
+then the paused queue recovers. Reports include thread identity, polling rounds,
+packet counters, and frame ownership.
+
+Lifecycle behavior is covered through the public runner cases above rather than
+a second set of TCP-worker fault commands.
+Control/join deadlines are bounded; a stuck thread aborts the test process for
+supervisor cleanup rather than detaching a live namespace owner. Kernel XSK
+pool release is deferred, so immediate same-interface rebind is not guaranteed.
+
+These raw cases remain separate from the TCP cases below. Physical-NIC RSS
+and performance scaling remain unverified.
+
+### Multi-queue passive TCP: 3 cases
+
+- Two owning threads create separate smoltcp interfaces, reactors, and listeners
+  for the same `192.0.2.2:8000`, with thread-local streams and no shared stack lock.
+- Eight concurrent Linux connections, four per queue, each echo exactly 1 MiB
+  through 4 KiB socket buffers. Stable source-tuple steering and per-worker
+  tuple checks and exact per-flow bytes prove ownership; capture checks Ethernet
+  and checksums. This case uses the public `XdpApp` runner.
+- ARP replies deliberately enter queue zero while worker one needs resolution.
+  Queue zero distributes replies through preallocated lock-free SPSC rings
+  into each other stack's normal receive path.
+- The queue-zero ARP ingress contract is explicit: a real ARP request steered
+  to queue one fails `XdpApp` with the cause preserved through cleanup.
+- Pausing one TCP worker leaves the other worker's established transfer and timer
+  progressing; resuming recovers the queued payload and orderly EOF.
+
+Only the reactor-pause case retains a low-level TCP fixture, with one connection
+per queue and acknowledged pause/resume/snapshots. Ordinary workloads and
+startup/error/panic cases no longer use a second general TCP worker runner.
+
+Unprivileged tests cover queue-zero membership, ordered multi-consumer delivery,
+ARP saturation/disconnection, unexpected-queue ARP, and normal-stack
+validation, learning, expiry, and re-learning using controlled time. Each
+nonzero worker's inbox holds 16 fixed 42-byte replies; a reactor round handles
+at most eight copied replies. Queue zero has no copy inbox. The ARP transport's
+lock-free guarantee excludes test lifecycle/control channels and executor/kernel
+operations. Capture uses a read-back-verified, bounded 32 MiB receive buffer
+and drains queued packets before checking for capture loss.
+
+Raw-worker controls and the narrow TCP-pause fixture remain test support; normal
+multi-queue TCP tests now exercise the public optional `XdpApp` runner.
+Multi-queue active opens are not implemented: ARP-sharing reactors explicitly
+reject `connect` until port ownership and reverse steering are supported.
+End-to-end neighbor-expiry/control-saturation gates and physical RSS remain.
+
+### Async TCP: 15 cases
+
+The futures-io TCP sockets run alongside their reactor on Tokio LocalSet:
+
+- Dynamic ARP resolution and exact ICMP echo.
+- Short/near-MTU payloads and an exact 1 MiB echo through 4 KiB socket buffers.
+- 100 sequential connections and eight concurrent Linux clients.
+- Paused-reader flow control with an observed zero TCP window and recovery.
+- Graceful EOF, reset, and reconnect.
+- Actual 40 ms client-egress delay, verified with qdisc counters and timing.
+- Dropped client ACKs with nonzero qdisc drops and captured smoltcp
+  retransmission, followed by exact-once delivery.
+- Active TCP open to a Linux echo server with another exact 1 MiB transfer.
+- A two-second smoltcp connection timeout with TCP replies blocked and ARP
+  still enabled.
+
+- Partial writes and a 1 MiB response sent only after the Linux peer observes
+  write-half EOF.
+- Cancellation and reclamation of 32 pending connects under a TCP blackhole.
+- A cancelled pending read followed by a successful exact read.
+- Reactor shutdown waking a pending accept.
+- TCP progress during unrelated ingress, with a Tokio heartbeat that must
+  progress without any observed scheduling gap reaching 500 ms.
+
+### HTTP/1.1: 2 cases
+
+A hyper server runs on the same LocalSet as the reactor. The independent
+Linux client uses standard-library TCP sockets and checks HTTP framing,
+status, and exact response bodies:
+
+- Multiple requests on one keep-alive connection, including an empty body
+  and a 1 MiB request/response through 4 KiB TCP buffers.
+- A paused client reader with captured zero-window flow control, then exact
+  recovery. The final request half-closes the client's write side before
+  reading the response and verifies the server's closing EOF.
+- Eight concurrent clients, each receiving its exact 64 KiB response.
+
+These cases retain the async heartbeat, zero remaining sockets, and final
+frame-ownership checks. They do not establish HTTP/2, axum, or tonic support.
+
+The [Rust capture helper](crates/xdp-net-test/src/capture.rs) checks
+Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
+and retransmission evidence. Capture errors or dropped capture packets fail
+the case. Offloads are disabled and read back only on test-owned veths.
+Impairment is applied on Linux-client egress because AF_XDP copy-mode TX
+bypasses the normal server egress qdisc.
+
+Each successful case verifies TX completion accounting and final RX/TX
+ownership; TCP runs additionally require zero remaining sockets. Typed
+server reports verify connection and reset counts without stdout matching.
+One additional harness case deliberately panics after actual TCP traffic and
+verifies RAII server shutdown, namespace restoration, and namespace deletion.
+
+## Safety and deadlines
+
+- Normal errors and panics clean up server threads, capture, qdiscs, and
+  namespaces through RAII.
+- Nextest terminates a test after two 30-second slow periods, with a
+  ten-second grace period. Protocol and command operations also have
+  deadlines.
+- The supervisor has a 180-second overall run limit and a 45-second kill
+  grace, and sweeps only namespaces bearing its unique invocation identifier.
+  An unexpected namespace leak makes an otherwise successful run fail.
+- Uncatchable supervisor termination or a host crash can still require
+  manual removal of the affected `xdp-rust-*` namespaces shown by `ip netns list`.
+- Tests never change physical-interface offloads, host routes, or global
+  sysctls, and do not mount bpffs.
+
+Generic XDP/copy mode over veth does not establish physical-NIC native XDP,
+zero-copy, or DPDK-equivalent performance. If bpffs is not mounted, libxdp
+may warn that it is loading a single program without its dispatcher; that is
+sufficient for these isolated interfaces.
+
+## Library APIs
+
+`PacketSocket` owns one queue's resources and keeps raw descriptors private.
+`PacketSocket::open(interface)` retains queue-zero generic-XDP/copy behavior.
+Use `PacketSocket::open_on_queue(interface, queue_id, XdpMode::Native)` to
+request a specific queue and native XDP, still in copy mode; `XdpMode::Generic`
+explicitly selects generic XDP. Queue/mode errors never fall back silently.
+`XdpDevice` provides the same constructors.
+`try_send()` returns `false` on bounded backpressure; `progress()` performs
+nonblocking queue maintenance. `receive()` returns a borrowed `ReceivedFrame`
+that recycles on drop. `transmit()` reserves a writable token and a pending
+slot; an unused token returns both, including during unwinding.
+
+`XdpDevice` implements smoltcp's Ethernet `Device` with paired RX/TX tokens,
+a 1514-byte Ethernet limit (1500-byte IP MTU), and software checksums.
+Paired RX remains queued when no reply buffer is available.
+
+`runtime::Reactor` owns the device/interface and drives completions, refills,
+bounded ingress, egress, and timers with cooperative yields. The core library
+has no mandatory Tokio dependency; only the optional `XdpApp` runner uses Tokio.
+It currently polls continuously even while idle.
+
+Use `TcpListener`/`TcpStream` on one thread. In Tokio, use a current-thread
+runtime. If spawning reactor/connection tasks, use `LocalSet` and
+`spawn_local`, not `spawn`.
+`TcpListener::bind(&handle, port, backlog, options)` creates a bounded backlog;
+`accept().await` transfers a connection. `TcpStream::connect()` selects an
+unused ephemeral port. Streams implement futures-io traits. For Tokio I/O,
+add `tokio-util` with `features = ["compat"]` in the application and adapt
+the stream with `FuturesAsyncReadCompatExt::compat()`. The wrapper implements
+Tokio read/write traits without changing thread-local ownership.
+Tokio `shutdown()` delegates to futures-io `close()`, preserving write-half-close
+semantics.
+
+For hyper HTTP/1.1, wrap the adapted stream in `hyper_util::rt::TokioIo`:
+
+```rust
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+let io = hyper_util::rt::TokioIo::new(stream.compat());
+```
+
+Pass it to `hyper::server::conn::http1::Builder::serve_connection`. Drive the
+connection with `spawn_local` while the reactor runs on the same LocalSet;
+HTTP/1.1 does not require a separate hyper executor adapter. If clients
+may send FIN before reading their response, enable the builder's
+`half_close(true)`. Hyper dependencies belong to the application, not
+`xdp-net`, as does `tokio-util`. Axum, HTTP/2, and tonic integrations remain
+future work.
+
+Writes preserve partial-I/O semantics. `flush()` waits for acknowledgment;
+`close()` flushes then issues write-half FIN while retaining the readable
+half. Cancelling accept/read/write does not consume additional data or
+connections. Cancelling connect aborts its socket.
+
+The 128-socket cap includes listener backlog, live streams, and closing
+sockets. Exceeding it returns `OutOfMemory`. Buffers default to 4 KiB per
+direction and can be configured from 1 byte to 1 MiB.
+
+For graceful shutdown, drop listeners, close/drop streams, wait for
+`socket_count()` to reach zero, and call `handle.shutdown()`. The reactor
+returns the device for final checks. Failure/shutdown with live sockets wakes
+pending operations with `BrokenPipe`; reactor cancellation cannot flush
+outstanding packets.
+
+The two-second orphan-close/reset deadline fails the reactor explicitly on
+expiry. TIME_WAIT entries are reclaimed early rather than implementing full
+2-MSL retention. These are prototype limitations.
+
+## Development checks
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace --locked --jobs 1
+cargo clippy --workspace --all-targets --locked --jobs 1 -- -D warnings
+```
