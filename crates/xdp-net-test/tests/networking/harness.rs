@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use xdp_net_test::{Backend, Mode, Network, Server, peer};
+use xdp_net_test::{Mode, Network, Server, peer};
 
 #[test]
 fn panic_cleanup() -> Result<()> {
@@ -9,8 +9,7 @@ fn panic_cleanup() -> Result<()> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let network = Network::new(false).expect("create isolated cleanup probe");
         names = network.namespace_names().to_vec();
-        let _server = Server::start(&network, Backend::Async, Mode::Serve)
-            .expect("start cleanup probe server");
+        let _server = Server::start(&network, Mode::Serve).expect("start cleanup probe server");
         peer::transfer(b"cleanup-after-panic", 4096, false).expect("verify cleanup probe traffic");
         exercised = true;
         panic!("deliberate integration cleanup probe");

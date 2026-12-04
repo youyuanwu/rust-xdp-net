@@ -21,12 +21,12 @@ ownership.
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
 Integration tests run Rust code in-process with typed readiness/shutdown
-channels and reports. Packet, synchronous TCP, and async TCP helpers are
+channels and reports. Packet and async TCP helpers are
 modules in the `xdp-net-test` library under `src/`, not separate crates or CLI
 binaries. Scenario steps and assertions live in modules under `tests/networking/` as
-ordinary Rust tests, with shared scenario functions parameterized by backend
-and explicit tests for synchronous and async TCP. There are no test-generation
-macros or scenario dispatchers. A small `main.rs` includes the modules as one
+ordinary Rust tests, with TCP scenario bodies directly in the async test module
+and helpers only for reused setup. There are no test-generation macros or
+scenario dispatchers. A small `main.rs` includes the modules as one
 `networking` test binary. Tests reuse the library's topology,
 server, capture, and peer helpers, which call `xdp-net` directly and do not
 require Python or stdin/stdout control plumbing.
@@ -118,7 +118,6 @@ Filter and list cases using nextest filtersets:
 target/debug/xtask run --list
 target/debug/xtask run 'test(raw::)'
 target/debug/xtask run 'test(multi_queue::)'
-target/debug/xtask run 'test(sync_tcp::)'
 target/debug/xtask run 'test(async_tcp::)'
 target/debug/xtask run 'test(cancelled) or test(reset)'
 ```
@@ -158,7 +157,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 43 cases are defined in
+All 29 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -173,9 +172,8 @@ Rust thread inside its namespace, not as an external diagnostic process.
 The test thread enters the client namespace and restores its original
 namespace on cleanup.
 
-### Raw packets: 2 cases
+### Raw packets: 1 case
 
-- A complete 60-byte Ethernet frame and TX completion.
 - Bidirectional pressure and 10,000 frames per direction: 2,500 each of 60,
   128, 512, and 1514 bytes. Verify all bytes, per-run identifiers, sequences,
   duplicates, and final ownership accounting.
@@ -186,7 +184,7 @@ The loss-free duplex phase uses an eight-frame outstanding window; pressure
 tests do not send beyond RX capacity. These are not arbitrary-overload
 loss-free guarantees.
 
-### Multi-queue raw packets and workers: 7 cases
+### Multi-queue raw packets and workers: 4 cases
 
 - Two explicit RX queues on an isolated veth, each with a separate AF_XDP socket
   and UMEM, using native veth XDP and forced copy mode.
@@ -200,15 +198,15 @@ loss-free guarantees.
 - Reject unavailable/duplicate queues and a conflicting requested XDP mode
   without breaking the remaining sockets.
 
-The original two cases poll both sockets on one thread. Five additional cases
+Two cases poll both sockets on one thread. Two additional cases
 construct and drive each socket/UMEM on its own worker, verify 10,000 exact
 frames per worker, and exercise acknowledged pause/resume with queued RX:
 one worker completes 10,000 transfers while the paused worker consumes none,
 then the paused queue recovers. Reports include thread identity, polling rounds,
 packet counters, and frame ownership.
 
-Startup failure after binding either queue, unexpected worker failure, and
-panic cleanup must join all started workers and leave no XDP attachment.
+The shared worker coordinator's startup failure, unexpected failure, and panic
+cleanup are exercised by the TCP-worker cases below instead of duplicate raw cases.
 Control/join deadlines are bounded; a stuck thread aborts the test process for
 supervisor cleanup rather than detaching a live namespace owner. Kernel XSK
 pool release is deferred, so immediate same-interface rebind is not guaranteed.
@@ -230,9 +228,9 @@ and performance scaling remain unverified.
   to queue one fails the group with the cause preserved through cleanup.
 - Pausing one TCP worker leaves the other worker's established transfer and timer
   progressing; resuming recovers the queued payload and orderly EOF.
-- Startup rollback, worker failure, and panic cleanup preserve failures and leave
-  no attachment. Shutdown waits for both reactors to drain before releasing
-  their ARP endpoints.
+- Startup rollback and worker failure preserve failures and leave no attachment.
+  Panic cleanup runs after verified traffic on both queues. Shutdown waits for
+  both reactors to drain before releasing their ARP endpoints.
 
 Unprivileged tests cover queue-zero membership, ordered multi-consumer delivery,
 ARP saturation/disconnection, unexpected-queue ARP, and normal-stack
@@ -248,7 +246,9 @@ Multi-queue active opens are not implemented: ARP-sharing reactors explicitly
 reject `connect` until port ownership and reverse steering are supported.
 End-to-end neighbor-expiry/control-saturation gates and physical RSS remain.
 
-### Synchronous TCP: 10 cases
+### Async TCP: 15 cases
+
+The futures-io TCP sockets run alongside their reactor on Tokio LocalSet:
 
 - Dynamic ARP resolution and exact ICMP echo.
 - Short/near-MTU payloads and an exact 1 MiB echo through 4 KiB socket buffers.
@@ -261,11 +261,6 @@ End-to-end neighbor-expiry/control-saturation gates and physical RSS remain.
 - Active TCP open to a Linux echo server with another exact 1 MiB transfer.
 - A two-second smoltcp connection timeout with TCP replies blocked and ARP
   still enabled.
-
-### Async TCP: 15 cases
-
-Run the same ten scenarios through futures-io TCP sockets on Tokio LocalSet,
-plus:
 
 - Partial writes and a 1 MiB response sent only after the Linux peer observes
   write-half EOF.
@@ -299,7 +294,7 @@ Impairment is applied on Linux-client egress because AF_XDP copy-mode TX
 bypasses the normal server egress qdisc.
 
 Each successful case verifies TX completion accounting and final RX/TX
-ownership; async runs additionally require zero remaining sockets. Typed
+ownership; TCP runs additionally require zero remaining sockets. Typed
 server reports verify connection and reset counts without stdout matching.
 One additional harness case deliberately panics after actual TCP traffic and
 verifies RAII server shutdown, namespace restoration, and namespace deletion.

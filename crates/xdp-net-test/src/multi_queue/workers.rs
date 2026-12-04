@@ -154,15 +154,10 @@ impl Workers {
         Self::start_inner(network, None, true)
     }
 
+    /// Fail after the selected worker binds its socket, before reporting ready.
     pub fn start_tcp_failing(network: &Network, queue: usize) -> Result<Self> {
         ensure!(queue < 2, "startup failure queue must be 0 or 1");
         Self::start_inner(network, Some(queue), true)
-    }
-
-    /// Fail after the selected worker binds its socket, before reporting ready.
-    pub fn start_failing(network: &Network, queue: usize) -> Result<Self> {
-        ensure!(queue < 2, "startup failure queue must be 0 or 1");
-        Self::start_inner(network, Some(queue), false)
     }
 
     fn start_inner(network: &Network, fail_queue: Option<usize>, tcp: bool) -> Result<Self> {
@@ -211,14 +206,7 @@ impl Workers {
                                 &failed,
                             )
                         } else {
-                            run(
-                                &namespace,
-                                queue,
-                                fail_queue == Some(queue),
-                                receive_commands,
-                                events,
-                                &failed,
-                            )
+                            run(&namespace, queue, receive_commands, events, &failed)
                         };
                         if result.is_err() {
                             failed.store(true, Ordering::SeqCst);
@@ -404,14 +392,12 @@ struct Transfer {
 fn run(
     namespace: &str,
     queue: usize,
-    fail_startup: bool,
     commands: Receiver<Command>,
     events: SyncSender<Event>,
     failed: &AtomicBool,
 ) -> Result<WorkerReport> {
     let _entered = NamespaceGuard::enter(namespace)?;
     let mut socket = PacketSocket::open_on_queue("xdp-rx", queue.try_into()?, XdpMode::Native)?;
-    ensure!(!fail_startup, "injected queue {queue} startup failure");
     let (mut paused, mut rounds) = (false, 0);
     let snapshot = |socket: &PacketSocket, paused, rounds| WorkerReport {
         queue,

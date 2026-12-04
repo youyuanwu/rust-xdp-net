@@ -11,8 +11,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const STRESS_PACKETS: usize = 10_000;
 const WINDOW: usize = RING_SIZE / 2;
 
-/// Verify raw AF_XDP I/O directly on a dedicated veth pair.
-pub fn run(left_name: &str, right_name: &str, stress: bool) -> Result<()> {
+/// Verify raw AF_XDP backpressure and exact duplex traffic on a dedicated veth pair.
+pub fn run(left_name: &str, right_name: &str) -> Result<()> {
     ensure!(left_name != right_name, "TX and RX interfaces must differ");
 
     let mut left = PacketSocket::open(left_name)?;
@@ -27,50 +27,12 @@ pub fn run(left_name: &str, right_name: &str, stress: bool) -> Result<()> {
          rings={RING_SIZE}, RX/TX pools={POOL_SIZE} each"
     );
 
-    if stress {
-        exercise_backpressure(&mut left, &mut right, nonce)?;
-        run_duplex(&mut left, &mut right, nonce, STRESS_PACKETS)?;
-    } else {
-        run_smoke(&mut left, &mut right, nonce)?;
-    }
+    exercise_backpressure(&mut left, &mut right, nonce)?;
+    run_duplex(&mut left, &mut right, nonce, STRESS_PACKETS)?;
     check_recovered(&left)?;
     check_recovered(&right)?;
     println!(
         "PASS: all expected frames verified, all TX buffers reclaimed, RX ownership conserved"
-    );
-    Ok(())
-}
-
-fn run_smoke(left: &mut PacketSocket, right: &mut PacketSocket, nonce: u128) -> Result<()> {
-    let pattern = Pattern {
-        nonce,
-        phase: 0,
-        direction: 0,
-    };
-    let mut packet = [0; MAX_PACKET_SIZE];
-    let length = pattern.write(0, &mut packet);
-    ensure!(
-        left.try_send(&packet[..length])?,
-        "could not queue smoke frame"
-    );
-    let mut verifier = Verifier::new(pattern, 1);
-    let started = Instant::now();
-    while verifier.received() != 1 || left.counters().tx_completed != 1 {
-        ensure!(
-            started.elapsed() < TIMEOUT,
-            "timed out after 5s: matching frames={}, TX completed={}",
-            verifier.received(),
-            left.counters().tx_completed
-        );
-        left.progress()?;
-        right.progress()?;
-        drain(right, &mut verifier)?;
-        thread::yield_now();
-    }
-    right.progress()?;
-    println!(
-        "Smoke: exact {length}-byte frame verified ({:?})",
-        started.elapsed()
     );
     Ok(())
 }
