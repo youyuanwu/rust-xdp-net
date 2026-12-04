@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,8 +24,78 @@ pub fn connect() -> Result<TcpStream> {
     Ok(stream)
 }
 
+/// Bind a known Linux source port before connecting, for deterministic flow steering.
+pub fn connect_from(port: u16) -> Result<TcpStream> {
+    // SAFETY: a successful call returns a fresh, exclusively owned TCP descriptor.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    ensure!(
+        fd >= 0,
+        "create TCP peer: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: fd was created above and has no other owner.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    capture::option(
+        &fd,
+        libc::SOL_SOCKET,
+        libc::SO_SNDTIMEO,
+        &libc::timeval {
+            tv_sec: 5,
+            tv_usec: 0,
+        },
+    )?;
+    let address = |ip: std::net::Ipv4Addr, port: u16| libc::sockaddr_in {
+        sin_family: libc::AF_INET as u16,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let local = address(super::CLIENT, port);
+    // SAFETY: local is an initialized sockaddr_in with the matching length.
+    let bound = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            std::ptr::from_ref(&local).cast(),
+            std::mem::size_of_val(&local).try_into()?,
+        )
+    };
+    ensure!(
+        bound == 0,
+        "bind source port {port}: {}",
+        std::io::Error::last_os_error()
+    );
+    let remote = address(SERVER, 8000);
+    // SAFETY: remote has matching layout/length. SO_SNDTIMEO bounds Linux connect.
+    let connected = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            std::ptr::from_ref(&remote).cast(),
+            std::mem::size_of_val(&remote).try_into()?,
+        )
+    };
+    ensure!(
+        connected == 0,
+        "connect source port {port}: {}",
+        std::io::Error::last_os_error()
+    );
+    let stream = TcpStream::from(fd);
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(8)))?;
+    Ok(stream)
+}
+
 pub fn transfer(payload: &[u8], chunk: usize, pause: bool) -> Result<()> {
-    let mut stream = connect()?;
+    transfer_stream(connect()?, payload, chunk, pause)
+}
+
+pub fn transfer_stream(
+    mut stream: TcpStream,
+    payload: &[u8],
+    chunk: usize,
+    pause: bool,
+) -> Result<()> {
     if pause {
         capture::option(&stream, libc::SOL_SOCKET, libc::SO_RCVBUF, &4096i32)?;
     }

@@ -1,3 +1,6 @@
+//! Linux raw-socket peers and independent wire validation for isolated tests.
+//! AF_PACKET helpers use the kernel packet path, not AF_XDP rings or UMEM.
+
 use super::{CLIENT, SERVER};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -32,17 +35,27 @@ pub fn option<T>(socket: &impl AsRawFd, level: i32, name: i32, value: &T) -> io:
     Ok(())
 }
 
+/// An owned Linux raw socket, closed on drop; network configuration is fixture-owned.
 pub struct RawSocket(OwnedFd);
 
 impl RawSocket {
+    /// Open an Ethernet peer/capture socket on the standard client0 test interface.
     pub fn packet() -> Result<Self> {
+        Self::packet_on("client0")
+    }
+
+    /// Bind an AF_PACKET socket to an interface in the calling thread's namespace.
+    ///
+    /// Sends and receives full Ethernet frames. This does not create links,
+    /// install XDP, or select a queue; the fixture configures those separately.
+    pub fn packet_on(interface: &str) -> Result<Self> {
         let socket = Self::new(libc::AF_PACKET, i32::from((libc::ETH_P_ALL as u16).to_be()))?;
-        let name = CString::new("client0")?;
+        let name = CString::new(interface)?;
         // SAFETY: name is a NUL-terminated interface name.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         ensure!(
             index > 0,
-            "client0 interface lookup failed: {}",
+            "{interface} interface lookup failed: {}",
             io::Error::last_os_error()
         );
         let address = libc::sockaddr_ll {
@@ -66,6 +79,7 @@ impl RawSocket {
         Ok(socket)
     }
 
+    /// Create an unbound raw socket with a 100 ms receive timeout.
     pub fn new(domain: i32, protocol: i32) -> Result<Self> {
         // SAFETY: this creates a new fd owned exclusively by the returned OwnedFd.
         let fd = unsafe { libc::socket(domain, libc::SOCK_RAW | libc::SOCK_CLOEXEC, protocol) };
@@ -84,14 +98,25 @@ impl RawSocket {
         Ok(socket)
     }
 
+    /// Receive using the socket's timeout; timeout/error results remain visible.
     pub fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.recv_with_flags(buffer, 0)
+    }
+
+    /// Receive immediately, returning `WouldBlock` when no frame is available.
+    /// Per-call flags leave the socket's configured receive timeout unchanged.
+    pub fn recv_nonblocking(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.recv_with_flags(buffer, libc::MSG_DONTWAIT)
+    }
+
+    fn recv_with_flags(&self, buffer: &mut [u8], flags: i32) -> io::Result<usize> {
         // SAFETY: buffer is writable for its entire supplied length.
         let length = unsafe {
             libc::recv(
                 self.0.as_raw_fd(),
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),
-                0,
+                flags,
             )
         };
         if length < 0 {
@@ -261,18 +286,48 @@ pub struct Capture {
 impl Capture {
     pub fn start() -> Result<Self> {
         let socket = RawSocket::packet()?;
+        // Bypass the host's lower rmem_max cap for the bounded eight-flow capture.
         option(
             &socket.0,
             libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &(4 * 1024 * 1024i32),
+            libc::SO_RCVBUFFORCE,
+            &(16 * 1024 * 1024i32),
         )?;
+        let mut capacity = 0i32;
+        let mut length = std::mem::size_of_val(&capacity).try_into()?;
+        // SAFETY: capacity and length match the integer SO_RCVBUF output ABI.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.0.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                std::ptr::from_mut(&mut capacity).cast(),
+                &mut length,
+            )
+        };
+        ensure!(
+            result == 0,
+            "read capture buffer: {}",
+            io::Error::last_os_error()
+        );
+        ensure!(
+            capacity >= 32 * 1024 * 1024,
+            "capture buffer was capped: {capacity}"
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let (stopped, observed) = (stop.clone(), stats.clone());
         let thread = thread::spawn(move || {
             let mut buffer = [0; 65536];
-            while !stopped.load(Ordering::SeqCst) {
+            let mut draining = None;
+            loop {
+                if stopped.load(Ordering::SeqCst) {
+                    let started = draining.get_or_insert_with(Instant::now);
+                    ensure!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "capture drain deadline"
+                    );
+                }
                 match socket.recv(&mut buffer) {
                     Ok(length) => observed
                         .lock()
@@ -284,13 +339,23 @@ impl Capture {
                             io::ErrorKind::WouldBlock
                                 | io::ErrorKind::TimedOut
                                 | io::ErrorKind::Interrupted
-                        ) => {}
+                        ) =>
+                    {
+                        if draining.is_some() && error.kind() != io::ErrorKind::Interrupted {
+                            break;
+                        }
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
+            let drops = socket.drops()?;
             ensure!(
-                socket.drops()? == 0,
-                "capture dropped packets; evidence is incomplete"
+                drops == 0,
+                "capture dropped {drops} packets; evidence is incomplete (processed {} TCP packets)",
+                observed
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("capture mutex poisoned"))?
+                    .tcp_packets
             );
             Ok(())
         });

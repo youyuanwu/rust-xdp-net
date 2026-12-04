@@ -189,6 +189,8 @@ fn port_used(shared: &Shared, port: u16) -> bool {
 impl TcpStream {
     /// Actively connect, choosing an unused ephemeral port. Cancellation releases
     /// the partially connected socket through the reactor's bounded cleanup path.
+    /// ARP-sharing multi-queue reactors return `Unsupported` until reverse-flow
+    /// steering and cross-worker port ownership are implemented.
     pub async fn connect(
         reactor: &ReactorHandle,
         remote: SocketAddrV4,
@@ -197,6 +199,12 @@ impl TcpStream {
         let handle = {
             let mut shared = reactor.shared.borrow_mut();
             shared.check()?;
+            if !shared.active_open_supported {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "multi-queue active-open steering is not configured",
+                ));
+            }
             shared.capacity(1)?;
             let mut socket = options.socket()?;
             let mut port = None;
@@ -469,6 +477,23 @@ mod tests {
             }
             panic!("test handshake did not finish");
         }
+    }
+
+    #[test]
+    fn multi_queue_connect_requires_reverse_steering_without_allocating_a_socket() {
+        let network = TestNetwork::new();
+        network.reactor.shared.borrow_mut().active_open_supported = false;
+        let mut connect = Box::pin(TcpStream::connect(
+            &network.reactor,
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 8001),
+            TcpOptions::default(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        match connect.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
+            _ => panic!("multi-queue connect must fail before sending a SYN"),
+        }
+        assert_eq!(network.reactor.socket_count(), 0);
     }
 
     struct WakeCount(AtomicUsize);

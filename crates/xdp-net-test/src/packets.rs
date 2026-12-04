@@ -244,7 +244,7 @@ fn drain(socket: &mut PacketSocket, verifier: &mut Verifier) -> Result<()> {
     Ok(())
 }
 
-fn check_recovered(socket: &PacketSocket) -> Result<()> {
+pub(crate) fn check_ownership(socket: &PacketSocket) -> Result<()> {
     let counts = socket.frame_counts();
     ensure!(
         counts.tx_free == POOL_SIZE
@@ -261,6 +261,11 @@ fn check_recovered(socket: &PacketSocket) -> Result<()> {
             && counters.tx_submitted == counters.tx_completed,
         "TX accounting mismatch: {counters:?}"
     );
+    Ok(())
+}
+
+pub(crate) fn check_recovered(socket: &PacketSocket) -> Result<()> {
+    check_ownership(socket)?;
     let stats = socket.kernel_statistics()?;
     ensure!(
         stats.rx_dropped() == 0

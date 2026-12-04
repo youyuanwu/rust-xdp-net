@@ -1,15 +1,16 @@
-//! Single-queue, generic-XDP/copy-mode packet I/O with bounded frame ownership.
+//! Queue-local AF_XDP copy-mode packet I/O with bounded frame ownership.
 //!
 //! These sockets install libxdp's redirect program. Use dedicated test interfaces,
 //! not interfaces carrying the host's network connection.
 
+pub mod arp;
 mod device;
 pub mod runtime;
 pub mod tcp;
 
 pub use device::XdpDevice;
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ffi::CString, io};
 
 use anyhow::{Context, Result, ensure};
 use xsk_rs::{
@@ -26,6 +27,41 @@ pub const POOL_SIZE: usize = 32;
 pub const RING_SIZE: usize = 16;
 /// Maximum untagged Ethernet frame length, excluding FCS.
 pub const MAX_PACKET_SIZE: usize = 1514;
+
+/// Explicit XDP attachment mode. Neither variant permits automatic fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XdpMode {
+    Generic,
+    Native,
+}
+
+impl XdpMode {
+    fn flags(self) -> XdpFlags {
+        match self {
+            Self::Generic => XdpFlags::XDP_FLAGS_SKB_MODE,
+            Self::Native => XdpFlags::XDP_FLAGS_DRV_MODE,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Generic => Self::Native,
+            Self::Native => Self::Generic,
+        }
+    }
+}
+
+fn program_id(ifindex: u32, mode: XdpMode) -> Result<u32> {
+    let mut id = 0;
+    // SAFETY: id is writable for this synchronous query; no program is modified.
+    let result = unsafe {
+        libxdp_sys::bpf_xdp_query_id(ifindex.try_into()?, mode.flags().bits() as i32, &mut id)
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(-result)).context("query XDP attachment");
+    }
+    Ok(id)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -222,7 +258,7 @@ impl TransmitFrame<'_> {
     }
 }
 
-/// One AF_XDP socket on queue zero, with separate fixed-capacity RX/TX frame pools.
+/// One queue-bound AF_XDP socket with separate fixed-capacity RX/TX frame pools.
 ///
 /// Call [`Self::progress`] repeatedly to submit pending packets, reclaim TX
 /// completions, receive descriptors, and replenish RX buffers. No method blocks
@@ -245,6 +281,24 @@ impl PacketSocket {
     /// Requires suitable network/BPF privileges. Do not use on active host interfaces:
     /// libxdp's default program redirects their queue-zero ingress into this socket.
     pub fn open(interface: &str) -> Result<Self> {
+        Self::open_on_queue(interface, 0, XdpMode::Generic)
+    }
+
+    /// Bind an explicit queue in copy mode, reusing libxdp's redirect program.
+    ///
+    /// Only use dedicated interfaces. An existing attachment in the other mode
+    /// is rejected; queue and mode failures never fall back to another selection.
+    pub fn open_on_queue(interface: &str, queue_id: u32, mode: XdpMode) -> Result<Self> {
+        let c_name = CString::new(interface).context("invalid interface name")?;
+        // SAFETY: c_name is a valid NUL-terminated interface name.
+        let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+        if ifindex == 0 {
+            return Err(io::Error::last_os_error()).context("look up interface");
+        }
+        ensure!(
+            program_id(ifindex, mode.other())? == 0,
+            "interface {interface} already has an XDP attachment in a different mode"
+        );
         let name = interface.parse().context("invalid interface name")?;
         let ring_size = u32::try_from(RING_SIZE)?.try_into()?;
         let umem_config = UmemConfig::builder()
@@ -254,7 +308,7 @@ impl PacketSocket {
         let socket_config = SocketConfig::builder()
             .rx_queue_size(ring_size)
             .tx_queue_size(ring_size)
-            .xdp_flags(XdpFlags::XDP_FLAGS_SKB_MODE | XdpFlags::XDP_FLAGS_UPDATE_IF_NOEXIST)
+            .xdp_flags(mode.flags() | XdpFlags::XDP_FLAGS_UPDATE_IF_NOEXIST)
             .bind_flags(BindFlags::XDP_COPY | BindFlags::XDP_USE_NEED_WAKEUP)
             .build();
         let (umem, descriptors) = Umem::new(
@@ -264,8 +318,14 @@ impl PacketSocket {
         )
         .context("create UMEM (run the binary with sudo, not cargo)")?;
         // SAFETY: this UMEM is fresh and is never shared with another socket.
-        let (tx, rx, queues) = unsafe { Socket::new(socket_config, &umem, &name, 0) }
-            .with_context(|| format!("bind AF_XDP socket to {interface} queue 0"))?;
+        let (tx, rx, queues) = unsafe { Socket::new(socket_config, &umem, &name, queue_id) }
+            .with_context(|| {
+                format!("bind AF_XDP socket to {interface} queue {queue_id} in {mode:?} mode")
+            })?;
+        ensure!(
+            program_id(ifindex, mode)? != 0,
+            "requested {mode:?} XDP attachment is missing on {interface}"
+        );
         let (fill, completion) = queues.context("fill/completion queues missing")?;
         let mut socket = Self {
             umem,
