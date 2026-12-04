@@ -1,0 +1,727 @@
+//! Thread-local async TCP backed by smoltcp. The owning reactor must be running.
+
+use std::{
+    future::poll_fn,
+    io,
+    net::SocketAddrV4,
+    pin::Pin,
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+use futures_io::{AsyncRead, AsyncWrite};
+use smoltcp::{
+    iface::SocketHandle,
+    socket::tcp::{self, RecvError, State},
+    time::Duration as StackDuration,
+    wire::IpAddress,
+};
+
+use crate::runtime::{ReactorHandle, Shared};
+
+/// Per-socket bounded buffers and smoltcp's ingress/connection timeout.
+#[derive(Clone, Copy, Debug)]
+pub struct TcpOptions {
+    pub buffer_size: usize,
+    pub timeout: Option<Duration>,
+}
+
+impl Default for TcpOptions {
+    fn default() -> Self {
+        Self {
+            buffer_size: 4096,
+            timeout: Some(Duration::from_secs(10)),
+        }
+    }
+}
+
+impl TcpOptions {
+    fn socket(self) -> io::Result<tcp::Socket<'static>> {
+        if !(1..=1024 * 1024).contains(&self.buffer_size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TCP buffer size must be 1..=1048576",
+            ));
+        }
+        let timeout = self
+            .timeout
+            .map(|timeout| {
+                if timeout < Duration::from_millis(1) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "TCP timeout must be at least 1ms",
+                    ));
+                }
+                let micros = u64::try_from(timeout.as_nanos().div_ceil(1000)).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "TCP timeout is too large")
+                })?;
+                if micros > i64::MAX as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "TCP timeout must be at least 1ms and fit the stack's clock",
+                    ));
+                }
+                Ok(StackDuration::from_micros(micros))
+            })
+            .transpose()?;
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; self.buffer_size]),
+            tcp::SocketBuffer::new(vec![0; self.buffer_size]),
+        );
+        socket.set_timeout(timeout);
+        socket.set_ack_delay(None);
+        socket.set_nagle_enabled(false);
+        Ok(socket)
+    }
+}
+
+/// A bounded listener backlog. A cancelled `accept` does not remove a connection.
+pub struct TcpListener {
+    reactor: ReactorHandle,
+    handles: Vec<SocketHandle>,
+    port: u16,
+    options: TcpOptions,
+}
+
+impl TcpListener {
+    /// Listen on this reactor's IPv4 address. Backlog and active sockets share a
+    /// reactor-wide 128-socket limit; exceeding it returns `OutOfMemory` without
+    /// consuming a pending accepted connection.
+    pub fn bind(
+        reactor: &ReactorHandle,
+        port: u16,
+        backlog: usize,
+        options: TcpOptions,
+    ) -> io::Result<Self> {
+        if port == 0 || backlog == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "port and backlog must be nonzero",
+            ));
+        }
+        let mut shared = reactor.shared.borrow_mut();
+        shared.check()?;
+        shared.capacity(backlog)?;
+        if port_used(&shared, port) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "TCP port is already in use",
+            ));
+        }
+        let mut handles = Vec::with_capacity(backlog);
+        for _ in 0..backlog {
+            let mut socket = options.socket()?;
+            socket.listen(port).map_err(io::Error::other)?;
+            handles.push(shared.sockets.add(socket));
+        }
+        Ok(Self {
+            reactor: reactor.clone(),
+            handles,
+            port,
+            options,
+        })
+    }
+
+    pub async fn accept(&mut self) -> io::Result<TcpStream> {
+        poll_fn(|cx| self.poll_accept(cx)).await
+    }
+
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TcpStream>> {
+        let mut shared = self.reactor.shared.borrow_mut();
+        shared.check()?;
+        for handle in &mut self.handles {
+            let socket = shared.sockets.get_mut::<tcp::Socket>(*handle);
+            if matches!(socket.state(), State::Established | State::CloseWait) {
+                // Reserve the replacement before transferring the accepted socket.
+                shared.capacity(1)?;
+                let mut replacement = self.options.socket()?;
+                replacement.listen(self.port).map_err(io::Error::other)?;
+                let accepted = *handle;
+                *handle = shared.sockets.add(replacement);
+                return Poll::Ready(Ok(TcpStream {
+                    reactor: self.reactor.clone(),
+                    handle: accepted,
+                    write_closed: false,
+                }));
+            }
+            if !socket.is_open() {
+                socket.listen(self.port).map_err(io::Error::other)?;
+            }
+            socket.register_recv_waker(cx.waker());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for TcpListener {
+    fn drop(&mut self) {
+        let mut shared = self.reactor.shared.borrow_mut();
+        for handle in self.handles.drain(..) {
+            shared.retire(handle, true);
+        }
+    }
+}
+
+/// A single-owner, thread-local stream implementing futures-io traits.
+///
+/// For Tokio I/O, wrap the stream with `tokio_util::compat::FuturesAsyncReadCompatExt::compat`.
+/// It remains thread-local; use `LocalSet`/`spawn_local`, not `tokio::spawn`.
+///
+/// Dropping a stream starts a bounded graceful close. Dropping a pending
+/// connect aborts its socket. `poll_close` closes only the write half, allowing
+/// reads until the peer sends EOF. No operation holds a borrow across an await.
+pub struct TcpStream {
+    reactor: ReactorHandle,
+    handle: SocketHandle,
+    write_closed: bool,
+}
+
+fn port_used(shared: &Shared, port: u16) -> bool {
+    shared.sockets.iter().any(|(_, socket)| {
+        let smoltcp::socket::Socket::Tcp(socket) = socket;
+        socket
+            .local_endpoint()
+            .is_some_and(|endpoint| endpoint.port == port)
+            || socket.listen_endpoint().port == port
+    })
+}
+
+impl TcpStream {
+    /// Actively connect, choosing an unused ephemeral port. Cancellation releases
+    /// the partially connected socket through the reactor's bounded cleanup path.
+    /// ARP-sharing multi-queue reactors return `Unsupported` until reverse-flow
+    /// steering and cross-worker port ownership are implemented.
+    pub async fn connect(
+        reactor: &ReactorHandle,
+        remote: SocketAddrV4,
+        options: TcpOptions,
+    ) -> io::Result<Self> {
+        let handle = {
+            let mut shared = reactor.shared.borrow_mut();
+            shared.check()?;
+            if !shared.active_open_supported {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "multi-queue active-open steering is not configured",
+                ));
+            }
+            shared.capacity(1)?;
+            let mut socket = options.socket()?;
+            let mut port = None;
+            for _ in 49152..=u16::MAX {
+                let candidate = shared.next_port;
+                shared.next_port = candidate.checked_add(1).unwrap_or(49152);
+                if !port_used(&shared, candidate) {
+                    port = Some(candidate);
+                    break;
+                }
+            }
+            let port = port.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "no ephemeral TCP port")
+            })?;
+            socket
+                .connect(
+                    shared.interface.context(),
+                    (*remote.ip(), remote.port()),
+                    port,
+                )
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            shared.sockets.add(socket)
+        };
+        let stream = Self {
+            reactor: reactor.clone(),
+            handle,
+            write_closed: false,
+        };
+        let started = Instant::now();
+        poll_fn(|cx| {
+            let mut shared = stream.reactor.shared.borrow_mut();
+            shared.check()?;
+            let socket = shared.sockets.get_mut::<tcp::Socket>(stream.handle);
+            match socket.state() {
+                State::Established | State::CloseWait => Poll::Ready(Ok(())),
+                State::Closed => {
+                    let kind = if options
+                        .timeout
+                        .is_some_and(|timeout| started.elapsed() >= timeout)
+                    {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::ConnectionRefused
+                    };
+                    Poll::Ready(Err(io::Error::new(kind, "TCP connection failed")))
+                }
+                _ => {
+                    socket.register_recv_waker(cx.waker());
+                    Poll::Pending
+                }
+            }
+        })
+        .await?;
+        Ok(stream)
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddrV4> {
+        let shared = self.reactor.shared.borrow();
+        shared.check()?;
+        let endpoint = shared
+            .sockets
+            .get::<tcp::Socket>(self.handle)
+            .remote_endpoint()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "TCP peer is unavailable")
+            })?;
+        let IpAddress::Ipv4(address) = endpoint.addr;
+        Ok(SocketAddrV4::new(address, endpoint.port))
+    }
+}
+
+impl AsyncRead for TcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if buffer.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let mut shared = self.reactor.shared.borrow_mut();
+        shared.check()?;
+        let socket = shared.sockets.get_mut::<tcp::Socket>(self.handle);
+        match socket.recv_slice(buffer) {
+            Ok(0) => {
+                socket.register_recv_waker(cx.waker());
+                Poll::Pending
+            }
+            Ok(length) => Poll::Ready(Ok(length)),
+            Err(RecvError::Finished) => Poll::Ready(Ok(0)),
+            Err(RecvError::InvalidState) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "TCP receive aborted",
+            ))),
+        }
+    }
+}
+
+impl AsyncWrite for TcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let mut shared = self.reactor.shared.borrow_mut();
+        shared.check()?;
+        let socket = shared.sockets.get_mut::<tcp::Socket>(self.handle);
+        if self.write_closed || !socket.may_send() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TCP write half is closed",
+            )));
+        }
+        match socket.send_slice(data) {
+            Ok(0) => {
+                socket.register_send_waker(cx.waker());
+                Poll::Pending
+            }
+            Ok(length) => Poll::Ready(Ok(length)),
+            Err(error) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error))),
+        }
+    }
+
+    /// Flush waits until all queued bytes are acknowledged, not merely enqueued.
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut shared = self.reactor.shared.borrow_mut();
+        shared.check()?;
+        let socket = shared.sockets.get_mut::<tcp::Socket>(self.handle);
+        if socket.state() == State::Closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "TCP flush aborted",
+            )));
+        }
+        if socket.send_queue() == 0 {
+            Poll::Ready(Ok(()))
+        } else {
+            socket.register_send_waker(cx.waker());
+            Poll::Pending
+        }
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_closed {
+            return Poll::Ready(Ok(()));
+        }
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                self.reactor
+                    .shared
+                    .borrow_mut()
+                    .sockets
+                    .get_mut::<tcp::Socket>(self.handle)
+                    .close();
+                self.write_closed = true;
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(&mut self) {
+        let mut shared = self.reactor.shared.borrow_mut();
+        let state = shared.sockets.get::<tcp::Socket>(self.handle).state();
+        shared.retire(
+            self.handle,
+            matches!(state, State::SynSent | State::SynReceived),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::{
+        iface::{Config, Interface},
+        phy::{Loopback, Medium},
+        time::Instant as StackInstant,
+        wire::{EthernetAddress, IpCidr, Ipv4Address},
+    };
+    use std::{
+        cell::RefCell,
+        future::Future,
+        net::Ipv4Addr,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Wake, Waker},
+    };
+
+    struct TestNetwork {
+        reactor: ReactorHandle,
+        device: Loopback,
+        millis: i64,
+    }
+
+    impl TestNetwork {
+        fn new() -> Self {
+            let mut device = Loopback::new(Medium::Ethernet);
+            let mut interface = Interface::new(
+                Config::new(EthernetAddress([2, 0, 0, 0, 0, 1]).into()),
+                &mut device,
+                StackInstant::from_millis(0),
+            );
+            interface.update_ip_addrs(|addresses| {
+                addresses
+                    .push(IpCidr::new(Ipv4Address::new(192, 0, 2, 2).into(), 24))
+                    .unwrap();
+            });
+            Self {
+                reactor: ReactorHandle {
+                    shared: Rc::new(RefCell::new(Shared::new(interface))),
+                },
+                device,
+                millis: 0,
+            }
+        }
+
+        fn tick(&mut self) {
+            self.millis += 1;
+            let mut shared = self.reactor.shared.borrow_mut();
+            let Shared {
+                interface, sockets, ..
+            } = &mut *shared;
+            interface.poll(
+                StackInstant::from_millis(self.millis),
+                &mut self.device,
+                sockets,
+            );
+        }
+
+        fn pair(&mut self) -> (TcpStream, TcpStream) {
+            let options = TcpOptions {
+                buffer_size: 64,
+                ..TcpOptions::default()
+            };
+            let port = 8000 + self.millis as u16;
+            let mut listener = TcpListener::bind(&self.reactor, port, 1, options).unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            // Cancel a pending accept before a connection exists.
+            {
+                let mut accept = Box::pin(listener.accept());
+                assert!(accept.as_mut().poll(&mut cx).is_pending());
+            }
+            let reactor = self.reactor.clone();
+            let mut connect = Box::pin(TcpStream::connect(
+                &reactor,
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), port),
+                options,
+            ));
+            for _ in 0..20 {
+                if let Poll::Ready(result) = connect.as_mut().poll(&mut cx) {
+                    let client = result.unwrap();
+                    for _ in 0..20 {
+                        if let Poll::Ready(result) = listener.poll_accept(&mut cx) {
+                            return (client, result.unwrap());
+                        }
+                        self.tick();
+                    }
+                    panic!("server did not consume the final handshake ACK");
+                }
+                self.tick();
+            }
+            panic!("test handshake did not finish");
+        }
+    }
+
+    #[test]
+    fn multi_queue_connect_requires_reverse_steering_without_allocating_a_socket() {
+        let network = TestNetwork::new();
+        network.reactor.shared.borrow_mut().active_open_supported = false;
+        let mut connect = Box::pin(TcpStream::connect(
+            &network.reactor,
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 8001),
+            TcpOptions::default(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        match connect.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
+            _ => panic!("multi-queue connect must fail before sending a SYN"),
+        }
+        assert_eq!(network.reactor.socket_count(), 0);
+    }
+
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn pending_write_and_flush_preserve_bytes_and_wake_after_ack() {
+        let mut network = TestNetwork::new();
+        let (mut client, mut server) = network.pair();
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let data = [42; 96];
+        assert!(matches!(
+            Pin::new(&mut client).poll_write(&mut cx, &data),
+            Poll::Ready(Ok(64))
+        ));
+        assert!(
+            Pin::new(&mut client)
+                .poll_write(&mut cx, &data[64..])
+                .is_pending()
+        );
+        assert!(Pin::new(&mut client).poll_flush(&mut cx).is_pending());
+        for _ in 0..5 {
+            network.tick();
+        }
+        let mut received = [0; 96];
+        assert!(matches!(
+            Pin::new(&mut server).poll_read(&mut cx, &mut received),
+            Poll::Ready(Ok(64))
+        ));
+        assert_eq!(&received[..64], &data[..64]);
+        for _ in 0..5 {
+            network.tick();
+        }
+        assert!(count.0.load(Ordering::SeqCst) > 0);
+        assert!(matches!(
+            Pin::new(&mut client).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            Pin::new(&mut client).poll_write(&mut cx, &data[64..]),
+            Poll::Ready(Ok(32))
+        ));
+        for _ in 0..5 {
+            network.tick();
+        }
+        assert!(matches!(
+            Pin::new(&mut server).poll_read(&mut cx, &mut received),
+            Poll::Ready(Ok(32))
+        ));
+        assert_eq!(&received[..32], &data[64..]);
+    }
+
+    #[test]
+    fn write_half_close_preserves_read_half_and_reset_is_not_eof() {
+        let mut network = TestNetwork::new();
+        let (mut client, mut server) = network.pair();
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut server).poll_close(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        for _ in 0..5 {
+            network.tick();
+        }
+        let mut buffer = [0; 64];
+        assert!(matches!(
+            Pin::new(&mut client).poll_read(&mut cx, &mut buffer),
+            Poll::Ready(Ok(0))
+        ));
+        assert!(matches!(
+            Pin::new(&mut client).poll_write(&mut cx, b"after-fin"),
+            Poll::Ready(Ok(9))
+        ));
+        for _ in 0..5 {
+            network.tick();
+        }
+        assert!(matches!(
+            Pin::new(&mut server).poll_read(&mut cx, &mut buffer),
+            Poll::Ready(Ok(9))
+        ));
+        assert_eq!(&buffer[..9], b"after-fin");
+        assert!(
+            matches!(Pin::new(&mut server).poll_write(&mut cx, b"x"), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe)
+        );
+
+        let (mut client, mut server) = network.pair();
+        network
+            .reactor
+            .shared
+            .borrow_mut()
+            .sockets
+            .get_mut::<tcp::Socket>(client.handle)
+            .abort();
+        for _ in 0..5 {
+            network.tick();
+        }
+        assert!(
+            matches!(Pin::new(&mut server).poll_read(&mut cx, &mut buffer), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset)
+        );
+        // Empty I/O is still a no-op, not an EOF/reset probe.
+        assert!(matches!(
+            Pin::new(&mut client).poll_read(&mut cx, &mut []),
+            Poll::Ready(Ok(0))
+        ));
+        assert!(matches!(
+            Pin::new(&mut client).poll_write(&mut cx, &[]),
+            Poll::Ready(Ok(0))
+        ));
+    }
+
+    #[test]
+    fn cancelled_read_replaces_its_waker_without_consuming_bytes() {
+        let mut network = TestNetwork::new();
+        let (mut client, mut server) = network.pair();
+        let old = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let new = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let old_waker = Waker::from(old.clone());
+        let new_waker = Waker::from(new.clone());
+        let mut old_cx = Context::from_waker(&old_waker);
+        let mut new_cx = Context::from_waker(&new_waker);
+        let mut buffer = [0; 64];
+        assert!(
+            Pin::new(&mut server)
+                .poll_read(&mut old_cx, &mut buffer)
+                .is_pending()
+        );
+        assert!(
+            Pin::new(&mut server)
+                .poll_read(&mut new_cx, &mut buffer)
+                .is_pending()
+        );
+        assert!(matches!(
+            Pin::new(&mut client).poll_write(&mut new_cx, b"preserved"),
+            Poll::Ready(Ok(9))
+        ));
+        for _ in 0..5 {
+            network.tick();
+        }
+        assert_eq!(old.0.load(Ordering::SeqCst), 0);
+        assert!(new.0.load(Ordering::SeqCst) > 0);
+        assert!(matches!(
+            Pin::new(&mut server).poll_read(&mut new_cx, &mut buffer),
+            Poll::Ready(Ok(9))
+        ));
+        assert_eq!(&buffer[..9], b"preserved");
+    }
+
+    #[test]
+    fn reactor_failure_wakes_pending_io_and_prevents_new_sockets() {
+        let mut network = TestNetwork::new();
+        let (mut client, _server) = network.pair();
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut buffer = [0; 1];
+        assert!(
+            Pin::new(&mut client)
+                .poll_read(&mut cx, &mut buffer)
+                .is_pending()
+        );
+        network
+            .reactor
+            .shared
+            .borrow_mut()
+            .fail("injected device failure".into());
+        assert!(count.0.load(Ordering::SeqCst) > 0);
+        assert!(
+            matches!(Pin::new(&mut client).poll_read(&mut cx, &mut buffer), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe && error.to_string().contains("injected device failure"))
+        );
+        assert!(
+            matches!(TcpListener::bind(&network.reactor, 8001, 1, TcpOptions::default()), Err(error) if error.kind() == io::ErrorKind::BrokenPipe)
+        );
+    }
+
+    #[test]
+    fn cancelling_connect_aborts_it_and_invalid_options_leave_no_sockets() {
+        let network = TestNetwork::new();
+        let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 8000);
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let mut connect = Box::pin(TcpStream::connect(
+                &network.reactor,
+                remote,
+                TcpOptions::default(),
+            ));
+            assert!(connect.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(network.reactor.socket_count(), 1);
+        }
+        let shared = network.reactor.shared.borrow();
+        assert!(shared.sockets.iter().all(|(_, socket)| {
+            let smoltcp::socket::Socket::Tcp(socket) = socket;
+            socket.state() == State::Closed
+        }));
+        drop(shared);
+        for options in [
+            TcpOptions {
+                buffer_size: 0,
+                ..TcpOptions::default()
+            },
+            TcpOptions {
+                timeout: Some(Duration::ZERO),
+                ..TcpOptions::default()
+            },
+            TcpOptions {
+                timeout: Some(Duration::from_nanos(999_999)),
+                ..TcpOptions::default()
+            },
+            TcpOptions {
+                timeout: Some(Duration::MAX),
+                ..TcpOptions::default()
+            },
+        ] {
+            let mut connect = Box::pin(TcpStream::connect(&network.reactor, remote, options));
+            assert!(
+                matches!(connect.as_mut().poll(&mut cx), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::InvalidInput)
+            );
+        }
+        assert!(matches!(
+            TcpListener::bind(&network.reactor, 8001, usize::MAX, TcpOptions::default()),
+            Err(error) if error.kind() == io::ErrorKind::OutOfMemory
+        ));
+        assert_eq!(network.reactor.socket_count(), 1);
+    }
+}
