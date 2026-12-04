@@ -3,11 +3,15 @@
 //! These sockets install libxdp's redirect program. Use dedicated test interfaces,
 //! not interfaces carrying the host's network connection.
 
+#[cfg(feature = "tokio")]
+pub mod app;
 pub mod arp;
 mod device;
 pub mod runtime;
 pub mod tcp;
 
+#[cfg(feature = "tokio")]
+pub use app::{ShutdownHandle, WorkerContext, XdpApp};
 pub use device::XdpDevice;
 
 use std::{collections::VecDeque, ffi::CString, io};

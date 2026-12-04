@@ -45,7 +45,6 @@ pub(super) enum Command {
     Finish,
     Stop,
     Release,
-    Fail,
 }
 
 #[derive(Debug)]
@@ -146,21 +145,16 @@ pub struct Workers {
 
 impl Workers {
     pub fn start(network: &Network) -> Result<Self> {
-        Self::start_inner(network, None, false)
+        Self::start_inner(network, false)
     }
 
-    /// Create a reactor/listener/application on each queue's owning thread.
-    pub fn start_tcp(network: &Network) -> Result<Self> {
-        Self::start_inner(network, None, true)
+    /// Low-level single-connection TCP fixture for acknowledged reactor pausing.
+    /// Ordinary TCP workloads and lifecycle tests use XdpApp instead.
+    pub fn start_tcp_pause(network: &Network) -> Result<Self> {
+        Self::start_inner(network, true)
     }
 
-    /// Fail after the selected worker binds its socket, before reporting ready.
-    pub fn start_tcp_failing(network: &Network, queue: usize) -> Result<Self> {
-        ensure!(queue < 2, "startup failure queue must be 0 or 1");
-        Self::start_inner(network, Some(queue), true)
-    }
-
-    fn start_inner(network: &Network, fail_queue: Option<usize>, tcp: bool) -> Result<Self> {
+    fn start_inner(network: &Network, tcp: bool) -> Result<Self> {
         ensure!(
             network.namespace_names().len() == if tcp { 2 } else { 1 },
             "workers require the matching raw/TCP topology"
@@ -199,7 +193,6 @@ impl Workers {
                             super::tcp::run(
                                 &namespace,
                                 queue,
-                                fail_queue == Some(queue),
                                 fanout,
                                 receive_commands,
                                 events,
@@ -301,12 +294,6 @@ impl Workers {
             }
         }
         Ok(())
-    }
-
-    /// Inject an unexpected worker error; the group must subsequently fail shutdown.
-    pub fn fail(&self, queue: usize) -> Result<()> {
-        self.worker(queue)?.request(Command::Fail)?;
-        bail!("injected queue {queue} failure unexpectedly acknowledged")
     }
 
     /// Stop one worker without stopping the other queue.
@@ -439,7 +426,6 @@ fn run(
                 transfer.as_mut().context("no prepared transfer")?.finishing = true;
             }
             Ok(Command::Stop) => break,
-            Ok(Command::Fail) => bail!("injected queue {queue} worker failure"),
             Ok(Command::Release) => bail!("unexpected release for raw queue {queue}"),
             Err(TryRecvError::Disconnected) => bail!("queue {queue} controller disconnected"),
             Err(TryRecvError::Empty) => {}

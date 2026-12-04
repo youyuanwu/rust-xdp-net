@@ -1,3 +1,4 @@
+mod app;
 mod async_tcp;
 mod harness;
 mod http;

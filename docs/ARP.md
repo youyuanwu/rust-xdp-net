@@ -57,8 +57,10 @@ workers.
 - Each endpoint owns local counters. The coordinator passes configuration/control;
   it does not own a shared smoltcp interface or socket-set lock.
 
-Single-queue devices do not need a fan-out endpoint. Worker orchestration is
-currently provided by the test fixture, not a production service coordinator.
+Single-queue devices do not need a fan-out endpoint. The optional Tokio
+[`XdpApp` runner](../crates/xdp-net/src/app.rs) now configures ARP endpoints and
+coordinates queue-local reactor lifetimes; detailed control/reporting fixtures
+remain in test support.
 
 ## Receive path
 
@@ -167,8 +169,8 @@ device/interface/listener, acknowledge readiness, and start test clients only
 after every worker is ready. Early external ingress/map publication still needs
 production lifecycle review.
 
-During normal TCP shutdown, the
-[worker fixture](../crates/xdp-net-test/src/multi_queue/workers.rs) uses:
+During normal shutdown, the narrow
+[reactor-pause fixture](../crates/xdp-net-test/src/multi_queue/workers.rs) uses:
 
 1. Broadcast Stop and stop new application work.
 2. Drain connection tasks, sockets, and TX within bounded deadlines.
@@ -180,6 +182,15 @@ Retaining endpoints until all reactors stop prevents ordinary shutdown from
 appearing as an unexpected ARP-peer failure. TCP workers stop as a group.
 Unexpected worker failure instead fails the group; there is no connection
 migration, endpoint replacement, dynamic membership, or cache-history replay.
+
+`XdpApp` enforces the same endpoint lifetime without exposing fixture messages.
+Successful callbacks leave their reactors running until every callback finishes
+or the group stops; completing the queue-zero callback does not remove its ARP
+owner. Each stopped worker retains its device until all reactors have stopped.
+The runner uses shared completion state rather than a user-visible Drained/
+Release exchange. Callback errors/panics fail the group; requested shutdown
+cancels unfinished application futures. The factory callback does not own the
+device and must not stop its reactor independently of the group.
 
 ## Relationship to rust-dpdk-net
 
@@ -234,9 +245,11 @@ re-learning remain covered using controlled time.
 [Two-queue TCP cases](../crates/xdp-net-test/tests/networking/multi_queue.rs) cover
 worker-one cold-cache resolution with replies steered to queue zero, accounted
 fan-out/consumption, eight concurrent exact 1 MiB transfers, paused-worker
-isolation/recovery, producer/consumer failure, and startup/panic cleanup. A real
-ARP request deliberately steered to queue one fails the service group, retains
-the cause on repeated shutdown, and leaves no attachment.
+isolation/recovery. Ordinary flow/ARP cases use XdpApp; the
+[runner cases](../crates/xdp-net-test/tests/networking/app.rs) cover startup,
+producer/consumer callback error/panic, and peer-controller panic after traffic.
+A real ARP request deliberately steered to queue one fails XdpApp, retains
+the cause in its returned error, and leaves no attachment.
 
 Still required: end-to-end expiry/re-resolution across actual worker devices,
 service-level saturation/disconnection under traffic, and physical-NIC/RSS

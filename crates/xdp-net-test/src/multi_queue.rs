@@ -7,8 +7,9 @@
 //! constructs and drives each socket/UMEM on its own thread. Raw phases use
 //! [`sender`] inside [`crate::multi_queue_topology`], changing steering only
 //! between completed sends. TCP uses [`TcpSteering`] inside
-//! [`crate::multi_queue_tcp_topology`] and [`Workers::start_tcp`], retaining
-//! fixed flow rules until every connection has closed.
+//! [`crate::multi_queue_tcp_topology`] and the public XdpApp runner, retaining
+//! fixed flow rules until every connection has closed. [`Workers::start_tcp_pause`]
+//! is reserved for low-level reactor pause/resume tests.
 //! The topology fixture owns the namespace and removes its links/qdiscs;
 //! dropping the sockets releases their queue resources and libxdp references.
 
@@ -30,7 +31,7 @@ use crate::{
 
 mod tcp;
 mod workers;
-pub use tcp::{TcpFlowReport, TcpReport};
+pub use tcp::TcpReport;
 pub use workers::{WorkerReport, Workers};
 
 /// Configure the Linux peer's two-band multiq qdisc and initial queue-zero filter.

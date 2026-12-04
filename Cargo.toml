@@ -9,6 +9,7 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 futures-io = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
 http-body-util = "0.1"

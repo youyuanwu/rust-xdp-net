@@ -99,8 +99,9 @@ the kernel-peer scenarios through futures-io traits. The
 
 Applications use `tokio-util`'s `compat` feature to adapt futures-io streams
 to Tokio read/write traits, preserving partial I/O, acknowledgment flushes,
-and write-half shutdown. The production library has no Tokio dependency or
-custom Tokio I/O implementation. The
+and write-half shutdown. The core library has no mandatory Tokio dependency or
+custom Tokio I/O implementation. The optional `tokio` feature provides a general
+[`XdpApp` runner](../crates/xdp-net/src/app.rs), not a different socket API. The
 [HTTP helpers](../crates/xdp-net-test/src/http.rs) verify hyper HTTP/1.1 over
 `hyper_util::rt::TokioIo::new(stream.compat())`, with the reactor and
 connection tasks on one LocalSet:
@@ -128,15 +129,18 @@ followed by swapped steering assignments. Program identity and traffic survive
 closing/reopening either queue, and the final close removes the attachment.
 The original cases poll both queues on one thread. Additional cases now create
 and drive each socket/UMEM on its own worker thread, verify exact transfers and
-paused-worker isolation/recovery. The shared coordinator's startup/error/panic
-cleanup is exercised by TCP-worker cases rather than duplicated for raw workers.
+paused-worker isolation/recovery. Public-runner startup/error/panic cases replace
+the earlier duplicate TCP-worker lifecycle tests.
 Typed bounded control and joined final reports preserve queue-local ownership.
 Separate cases now run worker-local reactors/listeners on the same address/port:
 eight concurrent Linux flows transfer exactly 1 MiB each with stable tuple
 ownership. ARP replies entering queue zero unblock worker one's neighbor
 resolution through bounded normal-stack ingestion. Paused-worker TCP isolation,
-startup rollback, failure/panic cleanup, and a two-phase drain/release barrier
-are tested. Unprivileged tests verify reply validation, saturation/disconnect
+startup rollback and failure/panic cleanup use XdpApp. A low-level
+single-connection fixture remains solely for acknowledged reactor pausing.
+Successful public-runner teardown checks frame/socket ownership and invalid
+descriptors directly instead of depending on fixture-only final reports.
+Unprivileged tests verify reply validation, saturation/disconnect
 errors, and normal neighbor learning/expiry/re-learning with controlled time.
 Active opens and full neighbor/control gates remain; these tests do not establish
 physical-NIC RSS. See [MultiQueue.md](MultiQueue.md) for scope.
@@ -216,6 +220,14 @@ be established before calling this TCP scaling.
 
 ### Dependency and crate boundaries
 
+- Optional `XdpApp` in `xdp-net` manages queue-local stacks and Tokio runtimes,
+  passing `WorkerContext` to a user-supplied async factory. The factory can run
+  servers, clients, or both; its future remains thread-local. Queue-zero ARP
+  lifetime is independent of when its application returns. Normal completion
+  waits for local socket closure, whereas requested shutdown cancels unfinished
+  callbacks and local tasks. Signals and CLI parsing stay in the application.
+  Stack startup is coordinated; listener readiness and external RSS/flow
+  configuration remain caller responsibilities.
 - Keep three workspace crates: `xdp-net` for the production library,
   `xdp-net-test` for reusable test infrastructure under `src/` and scenario
   steps/assertions in integration modules under `tests/networking/`, and `xtask` for nextest
