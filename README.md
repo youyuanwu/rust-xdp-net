@@ -2,9 +2,15 @@
 
 Linux AF_XDP packet I/O and thread-local async TCP using
 [xsk-rs](https://github.com/DouglasGray/xsk-rs), libxdp, and smoltcp.
-Tokio LocalSet and hyper HTTP/1.1 interoperability are verified; axum,
-HTTP/2, and tonic integration remain future work.
-See the [design](docs/Design.md) for the architecture.
+Tokio LocalSet and hyper HTTP/1.1 interoperability are verified.
+Two-queue raw delivery and worker-local passive TCP are verified, including
+shared-IP/port flow ownership and bounded ARP-reply sharing.
+Axum, HTTP/2, and tonic follow only after per-queue
+ownership, flow steering, and ARP/neighbor handling are verified.
+See the [design](docs/Design.md) for the architecture and the dedicated
+[multi-queue design](docs/MultiQueue.md) for the next milestone.
+The [ARP design](docs/ARP.md) describes bounded reply sharing and neighbor-cache
+ownership.
 
 ## Workspace
 
@@ -41,6 +47,44 @@ require Python or stdin/stdout control plumbing.
 
 The crate builds vendored libxdp/libbpf; system libxdp is not required.
 
+## Simple TCP example
+
+[tcp_echo.rs](crates/xdp-net/examples/tcp_echo.rs) echoes one connection, then
+shuts down cleanly. The reactor and echo future run together on one thread.
+
+```sh
+cargo build -p xdp-net --example tcp_echo --jobs 1
+sudo -A target/debug/examples/tcp_echo server0
+```
+
+Use a **dedicated** interface in place of `server0`, never the host's uplink.
+The example reads its MAC and uses `192.0.2.2/24` only in smoltcp; do not assign
+that address to Linux. From a peer on the same link with `192.0.2.1/24`:
+
+```sh
+printf 'hello\n' | nc -N 192.0.2.2 8000
+```
+
+For veth, disable TX checksum, TSO, GSO, and GRO offloads on both test endpoints,
+as the integration harness does. This example uses generic XDP and copy mode.
+
+## Passive ARP queue observer
+
+[arp_rx_queues.rs](crates/xdp-net/examples/arp_rx_queues.rs) observes the kernel's
+recorded RX queue for inbound ARP, without attaching XDP, changing steering, or
+sending packets:
+
+```sh
+cargo build -p xdp-net --example arp_rx_queues --locked --jobs 1
+sudo -A target/debug/examples/arp_rx_queues 15 eth0 ens1
+```
+
+Replace interface names as needed. Socket-local filters exclude outgoing ARP;
+`Unrecorded` means missing queue metadata, **not queue zero**. No traffic,
+unavailable queue metadata, or capture loss cannot establish placement.
+This observes the skb receive path, not packets consumed earlier by native XDP.
+See the [ARP design](docs/ARP.md#observing-queue-placement) for limitations.
+
 ## Build once, run the archive
 
 Run these commands as your normal user:
@@ -73,6 +117,7 @@ Filter and list cases using nextest filtersets:
 ```sh
 target/debug/xtask run --list
 target/debug/xtask run 'test(raw::)'
+target/debug/xtask run 'test(multi_queue::)'
 target/debug/xtask run 'test(sync_tcp::)'
 target/debug/xtask run 'test(async_tcp::)'
 target/debug/xtask run 'test(cancelled) or test(reset)'
@@ -113,7 +158,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 30 cases are defined in
+All 43 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -140,6 +185,68 @@ namespace on cleanup.
 The loss-free duplex phase uses an eight-frame outstanding window; pressure
 tests do not send beyond RX capacity. These are not arbitrary-overload
 loss-free guarantees.
+
+### Multi-queue raw packets and workers: 7 cases
+
+- Two explicit RX queues on an isolated veth, each with a separate AF_XDP socket
+  and UMEM, using native veth XDP and forced copy mode.
+- Linux-peer `multiq`/`skbedit queue_mapping` steering, with readback and exact
+  filter-counter deltas. Verify 10,000 frames per queue across all four sizes,
+  exact replies, TX completions, and final ownership; then swap the tagged
+  streams between queues and verify delivery changes.
+- Reuse the same attached program across both sockets. Close the original
+  socket, verify the survivor still transfers, reopen the queue, and test the
+  other teardown order. The final socket must leave no XDP attachment.
+- Reject unavailable/duplicate queues and a conflicting requested XDP mode
+  without breaking the remaining sockets.
+
+The original two cases poll both sockets on one thread. Five additional cases
+construct and drive each socket/UMEM on its own worker, verify 10,000 exact
+frames per worker, and exercise acknowledged pause/resume with queued RX:
+one worker completes 10,000 transfers while the paused worker consumes none,
+then the paused queue recovers. Reports include thread identity, polling rounds,
+packet counters, and frame ownership.
+
+Startup failure after binding either queue, unexpected worker failure, and
+panic cleanup must join all started workers and leave no XDP attachment.
+Control/join deadlines are bounded; a stuck thread aborts the test process for
+supervisor cleanup rather than detaching a live namespace owner. Kernel XSK
+pool release is deferred, so immediate same-interface rebind is not guaranteed.
+
+These raw cases remain separate from the TCP cases below. Physical-NIC RSS
+and performance scaling remain unverified.
+
+### Multi-queue passive TCP: 6 cases
+
+- Two owning threads create separate smoltcp interfaces, reactors, and listeners
+  for the same `192.0.2.2:8000`, with thread-local streams and no shared stack lock.
+- Eight concurrent Linux connections, four per queue, each echo exactly 1 MiB
+  through 4 KiB socket buffers. Stable source-tuple steering and per-worker
+  tuple/byte reports prove ownership; capture checks Ethernet and checksums.
+- ARP replies deliberately enter queue zero while worker one needs resolution.
+  Queue zero distributes replies through preallocated lock-free SPSC rings
+  into each other stack's normal receive path.
+- The queue-zero ARP ingress contract is explicit: a real ARP request steered
+  to queue one fails the group with the cause preserved through cleanup.
+- Pausing one TCP worker leaves the other worker's established transfer and timer
+  progressing; resuming recovers the queued payload and orderly EOF.
+- Startup rollback, worker failure, and panic cleanup preserve failures and leave
+  no attachment. Shutdown waits for both reactors to drain before releasing
+  their ARP endpoints.
+
+Unprivileged tests cover queue-zero membership, ordered multi-consumer delivery,
+ARP saturation/disconnection, unexpected-queue ARP, and normal-stack
+validation, learning, expiry, and re-learning using controlled time. Each
+nonzero worker's inbox holds 16 fixed 42-byte replies; a reactor round handles
+at most eight copied replies. Queue zero has no copy inbox. The ARP transport's
+lock-free guarantee excludes test lifecycle/control channels and executor/kernel
+operations. Capture uses a read-back-verified, bounded 32 MiB receive buffer
+and drains queued packets before checking for capture loss.
+
+The worker coordinator is test support, not a production service API.
+Multi-queue active opens are not implemented: ARP-sharing reactors explicitly
+reject `connect` until port ownership and reverse steering are supported.
+End-to-end neighbor-expiry/control-saturation gates and physical RSS remain.
 
 ### Synchronous TCP: 10 cases
 
@@ -219,7 +326,12 @@ sufficient for these isolated interfaces.
 
 ## Library APIs
 
-`PacketSocket` owns queue-zero resources and keeps raw descriptors private.
+`PacketSocket` owns one queue's resources and keeps raw descriptors private.
+`PacketSocket::open(interface)` retains queue-zero generic-XDP/copy behavior.
+Use `PacketSocket::open_on_queue(interface, queue_id, XdpMode::Native)` to
+request a specific queue and native XDP, still in copy mode; `XdpMode::Generic`
+explicitly selects generic XDP. Queue/mode errors never fall back silently.
+`XdpDevice` provides the same constructors.
 `try_send()` returns `false` on bounded backpressure; `progress()` performs
 nonblocking queue maintenance. `receive()` returns a borrowed `ReceivedFrame`
 that recycles on drop. `transmit()` reserves a writable token and a pending
@@ -234,7 +346,8 @@ bounded ingress, egress, and timers with cooperative yields. The core library
 has no Tokio dependency. It currently polls continuously even while idle.
 
 Use `TcpListener`/`TcpStream` on one thread. In Tokio, use a current-thread
-runtime with `LocalSet` and `spawn_local`, not `spawn`.
+runtime. If spawning reactor/connection tasks, use `LocalSet` and
+`spawn_local`, not `spawn`.
 `TcpListener::bind(&handle, port, backlog, options)` creates a bounded backlog;
 `accept().await` transfers a connection. `TcpStream::connect()` selects an
 unused ephemeral port. Streams implement futures-io traits. For Tokio I/O,

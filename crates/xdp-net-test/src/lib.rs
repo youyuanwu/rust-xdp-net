@@ -6,6 +6,7 @@
 mod async_tcp;
 pub mod capture;
 pub mod http;
+pub mod multi_queue;
 mod packet;
 pub mod packets;
 pub mod peer;
@@ -47,6 +48,50 @@ pub fn command(program: &str, args: &[&str]) -> Result<String> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(String::from_utf8(output.stdout)?)
+}
+
+fn disable_offloads(namespace: &str, interface: &str) -> Result<()> {
+    command(
+        "ip",
+        &[
+            "netns", "exec", namespace, "ethtool", "-K", interface, "tx", "off", "tso", "off",
+            "gso", "off", "gro", "off",
+        ],
+    )?;
+    let features = command(
+        "ip",
+        &["netns", "exec", namespace, "ethtool", "-k", interface],
+    )?;
+    for feature in [
+        "tx-checksumming",
+        "tcp-segmentation-offload",
+        "generic-segmentation-offload",
+        "generic-receive-offload",
+    ] {
+        ensure!(
+            features
+                .lines()
+                .any(|line| line == format!("{feature}: off")
+                    || line == format!("{feature}: off [fixed]")),
+            "{interface}: required offload {feature} remains enabled"
+        );
+    }
+    Ok(())
+}
+
+fn check_queues(namespace: &str, interface: &str, queues: u32) -> Result<()> {
+    let links: Vec<Value> = serde_json::from_str(&command(
+        "ip",
+        &[
+            "-j", "-d", "-n", namespace, "link", "show", "dev", interface,
+        ],
+    )?)?;
+    let link = links.first().context("missing veth link information")?;
+    ensure!(
+        link["num_tx_queues"] == queues && link["num_rx_queues"] == queues,
+        "{interface}: unexpected queue counts: {link}"
+    );
+    Ok(())
 }
 
 struct NamespaceGuard(Option<File>);
@@ -91,6 +136,10 @@ pub struct Network {
 
 impl Network {
     pub fn new(raw: bool) -> Result<Self> {
+        Self::create(raw, 1)
+    }
+
+    fn create(raw: bool, queues: u32) -> Result<Self> {
         ensure!(
             Uid::effective().is_root(),
             "use cargo run -p xtask; only compiled integration tests need sudo"
@@ -112,11 +161,28 @@ impl Network {
         command("ip", &["netns", "add", &client])?;
         network.namespaces.push(client.clone());
         if raw {
+            let queues_string = queues.to_string();
             command(
                 "ip",
                 &[
-                    "-n", &client, "link", "add", "xdp-tx", "type", "veth", "peer", "name",
+                    "-n",
+                    &client,
+                    "link",
+                    "add",
+                    "xdp-tx",
+                    "numtxqueues",
+                    &queues_string,
+                    "numrxqueues",
+                    &queues_string,
+                    "type",
+                    "veth",
+                    "peer",
+                    "name",
                     "xdp-rx",
+                    "numtxqueues",
+                    &queues_string,
+                    "numrxqueues",
+                    &queues_string,
                 ],
             )?;
             for (name, mac) in [
@@ -138,8 +204,13 @@ impl Network {
                         "up",
                     ],
                 )?;
+                if queues > 1 {
+                    disable_offloads(&client, name)?;
+                    check_queues(&client, name, queues)?;
+                }
             }
         } else {
+            let queues_string = queues.to_string();
             network.server = format!("{prefix}-server");
             command("ip", &["netns", "add", &network.server])?;
             network.namespaces.push(network.server.clone());
@@ -151,11 +222,19 @@ impl Network {
                     "link",
                     "add",
                     "client0",
+                    "numtxqueues",
+                    &queues_string,
+                    "numrxqueues",
+                    &queues_string,
                     "type",
                     "veth",
                     "peer",
                     "name",
                     "server0",
+                    "numtxqueues",
+                    &queues_string,
+                    "numrxqueues",
+                    &queues_string,
                     "netns",
                     &network.server,
                 ],
@@ -179,31 +258,8 @@ impl Network {
                         "up",
                     ],
                 )?;
-                command(
-                    "ip",
-                    &[
-                        "netns", "exec", namespace, "ethtool", "-K", interface, "tx", "off", "tso",
-                        "off", "gso", "off", "gro", "off",
-                    ],
-                )?;
-                let features = command(
-                    "ip",
-                    &["netns", "exec", namespace, "ethtool", "-k", interface],
-                )?;
-                for feature in [
-                    "tx-checksumming",
-                    "tcp-segmentation-offload",
-                    "generic-segmentation-offload",
-                    "generic-receive-offload",
-                ] {
-                    ensure!(
-                        features
-                            .lines()
-                            .any(|line| line == format!("{feature}: off")
-                                || line == format!("{feature}: off [fixed]")),
-                        "{interface}: required offload {feature} remains enabled"
-                    );
-                }
+                disable_offloads(namespace, interface)?;
+                check_queues(namespace, interface, queues)?;
             }
             command(
                 "ip",
@@ -291,7 +347,18 @@ impl Drop for Network {
 }
 
 pub fn topology(raw: bool, test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {
-    let mut network = Network::new(raw)?;
+    with_network(Network::new(raw)?, test)
+}
+
+pub fn multi_queue_topology(test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {
+    with_network(Network::create(true, 2)?, test)
+}
+
+pub fn multi_queue_tcp_topology(test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {
+    with_network(Network::create(false, 2)?, test)
+}
+
+fn with_network(mut network: Network, test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {
     let result = test(&network);
     let cleanup = network.finish();
     match (result, cleanup) {

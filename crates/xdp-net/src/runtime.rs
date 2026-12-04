@@ -16,7 +16,7 @@ use smoltcp::{
     time::Instant as StackInstant,
 };
 
-use crate::{POOL_SIZE, RING_SIZE, XdpDevice};
+use crate::{Counters, FrameCounts, POOL_SIZE, RING_SIZE, XdpDevice, arp::ArpStats};
 
 pub(crate) const MAX_SOCKETS: usize = 128;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -31,10 +31,12 @@ pub(crate) struct Shared {
     pub(crate) sockets: SocketSet<'static>,
     pub(crate) started: Instant,
     pub(crate) next_port: u16,
+    pub(crate) active_open_supported: bool,
     orphans: Vec<Orphan>,
     failure: Option<String>,
     shutdown: bool,
     stopped: bool,
+    statistics: ReactorStats,
 }
 
 impl Shared {
@@ -44,10 +46,12 @@ impl Shared {
             sockets: SocketSet::new(vec![]),
             started: Instant::now(),
             next_port: 49152,
+            active_open_supported: true,
             orphans: Vec::new(),
             failure: None,
             shutdown: false,
             stopped: false,
+            statistics: ReactorStats::default(),
         }
     }
 
@@ -125,6 +129,15 @@ impl Shared {
     }
 }
 
+/// A snapshot updated after each completed reactor round.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReactorStats {
+    pub rounds: u64,
+    pub frames: FrameCounts,
+    pub counters: Counters,
+    pub arp: ArpStats,
+}
+
 /// A thread-local handle used to create TCP sockets and request reactor shutdown.
 ///
 /// The handle and sockets are deliberately not `Send`/`Sync`. On Tokio, use a
@@ -135,6 +148,10 @@ pub struct ReactorHandle {
 }
 
 impl ReactorHandle {
+    pub fn statistics(&self) -> ReactorStats {
+        self.shared.borrow().statistics
+    }
+
     /// Number of live and closing sockets, including the listener backlog.
     pub fn socket_count(&self) -> usize {
         self.shared.borrow().sockets.iter().count()
@@ -163,10 +180,13 @@ impl Reactor {
     /// The interface's timestamp origin should be zero. The reactor uses elapsed
     /// monotonic time from construction and advances timers even without ingress.
     pub fn new(device: XdpDevice, interface: Interface) -> Self {
+        let mut shared = Shared::new(interface);
+        shared.active_open_supported = !device.shares_arp();
+        shared.statistics.frames = device.packet_socket().frame_counts();
         Self {
             device: Some(device),
             handle: ReactorHandle {
-                shared: Rc::new(RefCell::new(Shared::new(interface))),
+                shared: Rc::new(RefCell::new(shared)),
             },
         }
     }
@@ -200,6 +220,12 @@ impl Reactor {
         interface.poll_egress(timestamp, device, sockets);
         device.progress()?;
         shared.reap()?;
+        shared.statistics = ReactorStats {
+            rounds: shared.statistics.rounds + 1,
+            frames: device.packet_socket().frame_counts(),
+            counters: device.packet_socket().counters(),
+            arp: device.arp_stats(),
+        };
         Ok(())
     }
 

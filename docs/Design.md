@@ -3,7 +3,13 @@
 Status: owned packet queues, sustained raw-I/O verification, synchronous
 smoltcp TCP/IP, a cooperative reactor with thread-local futures-io TCP, and
 hyper HTTP/1.1 interoperability through tokio-util compatibility are implemented.
-Axum, HTTP/2, and tonic integration below remains proposed.
+Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
+queue-owning workers are also implemented. Two-queue passive TCP now verifies a
+shared address/port, stable flow ownership, and bounded ARP-reply sharing.
+Multi-queue active opens and the remaining neighbor/control gates come before
+axum, HTTP/2, and tonic; those features are not implemented yet.
+The dedicated [multi-queue design](MultiQueue.md) defines the proposed
+ownership, steering, control-plane, lifecycle, and acceptance gates.
 
 ## Objective
 
@@ -13,7 +19,8 @@ Build an AF_XDP-backed Rust networking library with capabilities similar to
 - A userspace TCP/IP stack using smoltcp.
 - Async TCP listeners and streams.
 - Integration with Tokio, hyper, axum, and tonic.
-- Eventually, UDP and multi-queue scaling.
+- Multi-queue, queue-per-worker TCP scaling before further framework integration.
+- Eventually, UDP.
 
 Replace the DPDK packet-I/O backend, not the TCP/IP stack. Functional parity and
 performance parity are separate goals. AF_XDP still involves kernel execution;
@@ -22,8 +29,10 @@ native XDP nor AF_XDP zero-copy implies application-level zero-copy.
 
 Both synchronous and async userspace TCP now communicate with an ordinary
 Linux peer over isolated veths. Hyper HTTP/1.1 now works on Tokio LocalSet;
-the next framework milestone is axum routing,
-keeping the kernel-peer tests as interoperability gates.
+multi-queue passive TCP now works too. The next steps are active-open steering
+and the remaining neighbor/control gates.
+Defer axum routing until those gates pass, keeping the existing single-queue
+and HTTP tests as regression gates.
 
 ## Current evidence
 
@@ -108,9 +117,34 @@ and response bytes independently of hyper. The existing timer-fairness and
 ownership gates also cover these HTTP scenarios. HTTP/1.1 uses `spawn_local`
 and needs no separate hyper executor implementation.
 
-These are functional tests, not evidence of native-driver operation,
+These are functional tests, not evidence of physical-NIC native-XDP operation,
 zero-copy, low idle CPU consumption, HTTP/2/framework compatibility, or
 performance parity.
+
+The [multi-queue raw cases](../crates/xdp-net-test/tests/networking/multi_queue.rs)
+now demonstrate native veth XDP and copy-mode reception on two actual queue-bound
+sockets with separate UMEMs. Each receives and echoes 10,000 exact frames,
+followed by swapped steering assignments. Program identity and traffic survive
+closing/reopening either queue, and the final close removes the attachment.
+The original cases poll both queues on one thread. Additional cases now create
+and drive each socket/UMEM on its own worker thread, verify exact transfers and
+paused-worker isolation/recovery, and exercise startup/error/panic cleanup.
+Typed bounded control and joined final reports preserve queue-local ownership.
+Separate cases now run worker-local reactors/listeners on the same address/port:
+eight concurrent Linux flows transfer exactly 1 MiB each with stable tuple
+ownership. ARP replies entering queue zero unblock worker one's neighbor
+resolution through bounded normal-stack ingestion. Paused-worker TCP isolation,
+startup rollback, failure/panic cleanup, and a two-phase drain/release barrier
+are tested. Unprivileged tests verify reply validation, saturation/disconnect
+errors, and normal neighbor learning/expiry/re-learning with controlled time.
+Active opens and full neighbor/control gates remain; these tests do not establish
+physical-NIC RSS. See [MultiQueue.md](MultiQueue.md) for scope.
+
+ARP sharing now requires queue-zero ingress and uses one preallocated lock-free
+SPSC ring per nonzero worker, rather than a channel mesh. Unexpected-queue ARP
+fails the group; ordinary copied replies still use smoltcp validation/expiry.
+This guarantee covers ARP transport, not lifecycle/control channels or the
+executor/kernel. See the [ARP design](ARP.md).
 
 All integration cases are ordinary Rust `#[test]` functions in a target gated
 by the explicit `integration` Cargo feature, not ignored tests. Default
@@ -165,6 +199,20 @@ Owned frame pools + RX/TX/fill/completion queues
 xsk-rs -> libxdp-sys -> libxdp/libbpf -> Linux AF_XDP
 ```
 
+The next phase replicates this stack per queue, not per connection:
+
+```text
+Ingress flow steering
+  +-- queue 0 -> socket + UMEM -> worker 0: reactor + smoltcp + local application
+  +-- queue 1 -> socket + UMEM -> worker 1: reactor + smoltcp + local application
+```
+
+Each worker owns its buffers, TCP state, and executor. Streams and reactor
+handles remain thread-local; do not make them `Send` or share a socket set
+behind a lock. The initial multi-queue service uses one userspace IPv4 address
+and listening port across workers, so flow ownership and ARP handling must
+be established before calling this TCP scaling.
+
 ### Dependency and crate boundaries
 
 - Keep three workspace crates: `xdp-net` for the production library,
@@ -198,11 +246,11 @@ into this project's dependency graph.
 
 ### Initial scope
 
-Use one queue and one owning worker thread. Initially use generic XDP, copy
-mode, a standard 1500-byte IP MTU, software checksums, and bounded buffers.
-Do not initially implement shared UMEM between sockets, jumbo frames,
-multi-buffer packets, RSS, CPU affinity, hardware offloads, or an OS-thread
-bridge.
+The completed baseline uses one queue and one owning worker thread, generic
+XDP, copy mode, a standard 1500-byte IP MTU, software checksums, and bounded
+buffers. The next phase adds multiple queues and verified flow steering.
+Shared UMEM between sockets, jumbo frames, multi-buffer packets, CPU affinity,
+hardware offloads, and an OS-thread bridge remain outside that phase.
 
 ## Packet ownership and backpressure
 
@@ -445,12 +493,35 @@ make progress during sustained ingress, retransmission timers run without
 ingress, cancellation releases resources, and repeated connection churn does
 not accumulate sockets or frames.
 
-### 5. Framework integration
+### 5. Multi-queue TCP (in progress)
+
+Complete this milestone before adding axum, HTTP/2, or tonic. Merely making
+the queue ID configurable or binding two sockets is not sufficient.
+
+The detailed proposal is in [MultiQueue.md](MultiQueue.md). Its sequence is:
+
+1. Completed for the raw proof: two-queue ingress, explicit queue/mode selection,
+   separate UMEMs, and libxdp program reuse/teardown in both creation orders.
+2. Completed for raw workers: private queue ownership on separate threads,
+   bounded startup/shutdown control, pause/resume isolation, and failure cleanup.
+3. Completed for passive TCP: one smoltcp stack/reactor per worker, stable tuple
+   ownership on a shared IP/port, bounded ARP-reply fan-out, pause/resume isolation,
+   and joined drain/release shutdown. ARP-sharing reactors reject active opens.
+   Next: implement verified reverse steering and nonconflicting local ports.
+4. Pass per-queue raw/TCP, backpressure, neighbor-expiry, failure, and cleanup
+   gates against an independent Linux peer. Preserve the single-queue and
+   HTTP/1.1 regression cases.
+
+The dedicated document owns the detailed acceptance criteria and unresolved
+device/dependency questions. Virtual queue tests do not establish physical-NIC
+RSS behavior or performance gains.
+
+### 6. Framework integration (after multi-queue)
 
 Add gates in increasing dependency order:
 
 1. Completed: hyper HTTP/1.1 request/response on Tokio LocalSet.
-2. axum routing and concurrent requests.
+2. After milestone 5: axum routing and concurrent requests.
 3. HTTP/2 persistent and multiplexed requests.
 4. tonic unary and streaming gRPC.
 
@@ -458,7 +529,7 @@ Check exact bodies, large bodies, backpressure, cancellation, and graceful
 shutdown. Add client adapters, TLS, UDP, QUIC, and HTTP/3 as separate follow-up
 features, not prerequisites for the initial TCP milestone.
 
-### 6. Native NIC operation
+### 7. Native NIC operation
 
 Use a dedicated interface or an explicitly approved test environment with an
 independent peer. Do not attach the default redirect-all program to the
@@ -467,6 +538,8 @@ machine's management interface.
 - Force driver/native XDP and AF_XDP copy mode, failing rather than silently
   falling back to generic mode.
 - Verify ARP, TCP interoperability, and repeated attachment/cleanup.
+- On a multi-queue NIC, verify actual RSS/steering, per-queue traffic, and
+  stable flow ownership; do not infer these from virtual-device tests.
 - For coexistence on an active interface, first implement selective XDP
   redirection for the userspace address and its required ARP traffic, with
   unrelated traffic taking `XDP_PASS`.
@@ -478,12 +551,11 @@ Custom XDP program loading and XSK map management become necessary for
 selective dispatch. Decide on Aya versus libbpf/libxdp integration when that
 requirement is implemented, rather than adding a second loader now.
 
-### 7. Scaling and performance
+### 8. Performance
 
-Only after single-queue correctness, add queue-per-worker scaling, RSS
-validation, and ARP/neighbor handling across queues. Verify that each flow
-reaches the worker owning its TCP state and that all workers can resolve
-neighbors; do not assume broadcast ARP reaches every queue.
+Multi-queue correctness is an earlier gate, not a result of benchmarking.
+Measure scaling only after per-flow ownership, ARP/neighbor handling, and
+queue-local resource recovery have been verified.
 
 Benchmark generic/copy, native/copy, and zero-copy only where supported.
 Report throughput, p50/p99 latency, CPU usage including idle usage, memory,
@@ -519,8 +591,17 @@ DPDK-equivalent performance from functional parity.
    LocalSet with the existing interoperability and packet ownership gates.
 5. Completed: tokio-util compatibility and hyper HTTP/1.1 on LocalSet,
    including keep-alive, large bodies, backpressure, half-close, and concurrency.
-6. Next: axum routing, followed by HTTP/2 and tonic integrations with explicit
-   local-executor compatibility checks.
+6. Completed for raw packets: explicit queue/mode selection, two native-veth RX
+   queues with private UMEMs, verified steering swaps, and libxdp attachment
+   reuse/teardown. Raw worker threads now also pass isolation and failure/cleanup
+   gates. Worker-local passive TCP now passes shared-IP/port, flow ownership,
+   ARP-sharing, isolation, and lifecycle tests. Next: active-open steering and
+   the remaining neighbor/control gates in [MultiQueue.md](MultiQueue.md).
+7. After multi-queue acceptance passes: axum routing, followed by HTTP/2 and
+   tonic integrations with explicit local-executor compatibility checks.
+8. Dedicated-NIC operation, hardware RSS validation, and measured performance
+   scaling; an approved device may be needed earlier if virtual devices cannot
+   exercise the multi-queue acceptance tests.
 
 This sequence validates the AF_XDP-specific risks first and preserves the
 raw-packet regression tests while building toward application-level support.
