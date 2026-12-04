@@ -26,6 +26,7 @@ use crate::{
     POOL_SIZE, XdpDevice, XdpMode,
     arp::ArpFanout,
     runtime::{Reactor, ReactorHandle},
+    tcp::PortRegistry,
 };
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -188,6 +189,7 @@ impl XdpApp {
             completed: AtomicUsize::new(0),
             drained: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
+            ports: PortRegistry::default(),
         };
         thread::scope(|scope| {
             let mut workers = Vec::new();
@@ -265,6 +267,7 @@ struct Group {
     completed: AtomicUsize,
     drained: AtomicUsize,
     failed: AtomicBool,
+    ports: PortRegistry,
 }
 
 fn interface_mac(interface: &str) -> Result<EthernetAddress> {
@@ -347,7 +350,7 @@ where
                     .push(app.address.into())
                     .expect("one address fits");
             });
-            let reactor = Reactor::new(device, interface);
+            let reactor = Reactor::new_with_ports(device, interface, group.ports.clone());
             let handle = reactor.handle();
             let context = WorkerContext {
                 queue_id: queue,

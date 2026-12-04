@@ -92,8 +92,18 @@ A five-second startup acknowledgment deadline bounds readiness waits.
 After shutdown, a five-second join deadline aborts rather than detaching a
 stuck worker, including one blocked by application code. Normal device release
 waits for all reactors to stop. Single-queue clients work; multi-queue active
-connects still return `Unsupported` pending port ownership/reverse steering.
+connects still return `Unsupported` pending verified reverse steering.
 The core device/reactor/TCP APIs remain usable without Tokio.
+
+Workers share a TCP port registry: outbound ports are exclusive across the
+group, while the same listener port can be bound once per queue. Accepted and
+closing sockets retain their reservations independently of application futures.
+Early-reaped TIME_WAIT sockets leave a ten-second port hold-down. Allocation
+and final release use a short mutex; packet I/O does not acquire it. Low-level
+users can clone `tcp::PortRegistry` into `Reactor::new_with_ports` for each queue
+on the same interface/IP. Keep that registry alive across reactor replacement
+to preserve hold-downs. This does not coordinate ports with the kernel stack
+or other processes, and does not configure reverse steering.
 
 ## Minimal TCP echo example
 

@@ -156,8 +156,12 @@ Implemented API:
   `XdpDevice::with_arp_fanout(endpoint)` before constructing the interface/reactor.
   Queue mismatch or replacing an attached endpoint is an error.
 - ARP-sharing reactors keep passive TCP unchanged but reject `TcpStream::connect`
-  with `Unsupported`; shared-port allocation and reverse-flow steering are not
-  implemented. Other single-queue reactors retain existing connect behavior.
+  with `Unsupported` until reverse-flow steering is implemented. Shared-port
+  reservations are implemented; single-queue reactors retain connect support.
+- `tcp::PortRegistry` coordinates exclusive outbound reservations and shared
+  listener ports across queue workers. `Reactor::new_with_ports` accepts a clone
+  for low-level groups; `XdpApp` shares one automatically. Use one registry for
+  one interface/local IPv4 address and distinct queue IDs.
 - `ReactorHandle::statistics()` snapshots completed rounds, frame ownership,
   packet counters, and ARP-copy counters without sharing the device.
 
@@ -244,12 +248,35 @@ Applications run a listener/application instance on each worker.
 
 ### Active opens
 
-The current [ephemeral-port allocator](../crates/xdp-net/src/tcp.rs) is local to
-one reactor. Independent allocators are insufficient for a shared service IP.
-The multi-queue connection path needs both:
+The [shared port registry](../crates/xdp-net/src/tcp/ports.rs) supplies
+cross-worker reservations. The multi-queue connection path needs both:
 
-1. Nonconflicting local-port ownership across workers and listeners.
-2. A verified rule that the reverse TCP tuple reaches the initiating worker.
+1. Implemented: nonconflicting local-port ownership across workers and listeners.
+2. Pending: a verified rule that the reverse TCP tuple reaches the initiating worker.
+
+The registry is an `Arc<Mutex<...>>` shared by all XdpApp workers. The mutex is
+held only for allocation/final release, never across an await or for packet I/O.
+Outbound reservations are exclusive per local port, including across different
+remote endpoints; tuple-based reuse is intentionally not implemented. Listening
+ports can be shared by distinct queue IDs but cannot overlap outbound ports.
+Duplicate listener binds on the same queue fail, including while accepted
+connections from an earlier listener still own that port.
+
+Reactor-owned socket entries retain reference-counted leases. Listener backlog,
+replacement sockets, and accepted streams share their queue's listener lease.
+Dropping a listener or cancelling a connect does not release reservations until
+the reactor has cleaned up the corresponding sockets, including pending resets.
+Setup failures unwind unused reservations immediately. Exhaustion returns
+`AddrNotAvailable`; listener conflicts return `AddrInUse`.
+
+Early-reaped TIME_WAIT sockets retain a ten-second port hold-down matching the
+current smoltcp close delay. Reactor failure/shutdown also holds ports belonging
+to non-listening open connections before aborting them. This is a reuse guard,
+not full TIME_WAIT protocol handling or a production 2-MSL guarantee. Expired
+hold-down entries are reclaimed lazily when allocating/binding that port.
+Keep the registry alive across replacement reactors if those holds must survive.
+The registry is scoped to the application group, not other processes or the
+kernel stack; the userspace address must remain unassigned to the kernel.
 
 Preferred options, depending on the device:
 
