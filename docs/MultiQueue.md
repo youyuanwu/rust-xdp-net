@@ -36,12 +36,12 @@ verify:
   1 MiB through 4 KiB socket buffers with stable source-tuple steering.
 - Worker-one cold-cache resolution succeeds when ARP replies enter only queue
   zero; fan-out/consumption counts account for the bounded copies without loops.
-- Paused-worker TCP isolation, successful queued-payload recovery, and shared
-  coordinator startup/error/panic cleanup through TCP workers. Startup failure
-  after either worker binds and failure of either worker leave no attachment;
-  panic cleanup follows verified traffic on both queues. Observed worker errors
-  remain failures on subsequent shutdown. Both reactors stop before either ARP
-  endpoint is released during normal shutdown.
+- Paused-worker TCP isolation and successful queued-payload recovery through
+  a narrow fixture. Ordinary flow/ARP tests and startup/error/panic cleanup use
+  the public XdpApp runner. Startup failure before/after an earlier bind and
+  error/panic in either callback leave no attachment; controller panic cleanup
+  follows verified traffic on both queues and preserves the runner's error cause.
+  Both reactors stop before either ARP endpoint is released during normal shutdown.
 - Unprivileged tests exercise normal-stack Ethernet validation, neighbor
   learning/expiry/re-learning with controlled time, and explicit full/disconnected
   ARP inbox errors.
@@ -161,9 +161,23 @@ Implemented API:
 - `ReactorHandle::statistics()` snapshots completed rounds, frame ownership,
   packet counters, and ARP-copy counters without sharing the device.
 
-Worker lifecycle/orchestration is still test support, not a public production
-service coordinator. Callers must establish readiness and stable steering; the
-library does not configure RSS or Linux flow rules.
+The optional Tokio [`XdpApp` runner](../crates/xdp-net/src/app.rs) now owns
+general worker lifecycle/orchestration. It calls a user factory once per queue
+with a local reactor handle, actual queue ID, and shared shutdown handle; the
+returned future need not be `Send`. It does not choose a server/client protocol.
+All stacks are prepared before factories run, but listener readiness belongs to
+the application. A completed application leaves its reactor serving ARP until
+all applications finish or shutdown is requested. Normal completion waits for
+socket closure; requested shutdown cancels unfinished futures and local tasks,
+aborts sockets, drains TX, and joins workers. Devices are retained until every
+reactor stops. Startup/worker errors and panics fail the group explicitly.
+
+The [TCP echo server example](../crates/xdp-net/examples/tcp_echo_server.rs) uses this runner,
+leaving Clap and signal handling outside the library. Only raw-worker and
+reactor-pause/report fixtures remain test support; lifecycle cases use the public
+runner instead of a separate TCP fault-control protocol. Callers must establish stable steering;
+the library and example do not configure RSS or Linux flow rules. Early external
+ingress/map-publication ownership still needs production review.
 
 Further worker coordination must:
 
@@ -374,7 +388,8 @@ Commands/replies and joins have three-second deadlines; raw transfers have
 ten-second deadlines. An unexpected worker error signals the group to stop.
 Shutdown broadcasts stop before joining and preserves all worker errors,
 including ones already observed by the controller. RAII repeats cleanup on
-error/panic paths, with fault injection exercised by the TCP-worker cases below.
+error/panic paths. Application lifecycle failures are exercised through XdpApp
+rather than a second TCP fixture's fault commands.
 A thread that cannot be joined by its deadline aborts the
 test process so the existing supervisor can sweep the namespace; it is never
 silently detached.
@@ -385,7 +400,7 @@ of immediate same-interface rebind. Startup fault cases therefore use fresh
 test interfaces per injection, not arbitrary sleeps or retries that could hide
 an occupied queue. Queue-bind failures remain normal errors.
 
-### Passive TCP worker fixture (implemented)
+### Public TCP runner tests and narrow pause fixture (implemented)
 
 `multi_queue_tcp_topology` creates the two namespaces and two-queue veth pair.
 `TcpSteering` installs fixed source/destination IP, TCP protocol, source-port,
@@ -393,24 +408,28 @@ and service-port matches on `client0`, with read-back queue actions and packet
 counters. All ARP replies go to queue zero. Rules stay fixed while flows live.
 `peer::connect_from` binds declared Linux source ports before connecting.
 
-`Workers::start_tcp` reuses the bounded worker lifecycle/control channels.
-Each thread creates its own device, smoltcp interface, reactor, listener, and
-Tokio current-thread/LocalSet application. All workers listen on
-`192.0.2.2:8000`; streams remain thread-local. TCP reports add accepted/closed
-counts, exact echoed bytes, up to 16 accepted tuple/byte records, live socket
-counts, timer heartbeat/gaps, ARP counters, and kernel drop counters. Aggregate
-queue reports and exact per-flow bytes establish ownership, not a per-packet
-queue trace. TCP may recover from packet drops; final checks require ownership
-conservation and no invalid descriptors, not arbitrary-load zero drops.
+`Network::with_app` runs XdpApp in the server namespace while a Linux peer runs
+in the client namespace. An RAII stop handle requests shutdown on peer errors
+or panic, and normal error returns preserve both peer and runner causes.
+This helper coordinates test execution; it does not create its own network stack.
 
-Pause acknowledges that reactor polling has stopped; application/control timers
-remain responsive. Normal shutdown sends Stop to every worker, drains connection
-tasks/sockets and TX, and waits for every Drained acknowledgment before sending
-Release and joining. The stopped reactors retain their devices/ARP endpoints
-until release, preventing a clean shutdown from looking like peer failure.
-TCP queues stop as a group; individual Stop and prepared raw-transfer commands
-are rejected by the controller. Startup, unexpected failure, and panic cleanup
-retain the original worker cause and remove the final attachment.
+The flow-affinity callback binds the same address/port on each owning worker,
+checks four distinct expected TCP tuples and exact 1 MiB echoes per worker,
+monitors its local timer heartbeat/gap, waits for socket reclamation, and reports
+thread/queue identity plus ARP counters. The real packet wrong-queue ARP case also
+uses XdpApp. Final worker teardown validates socket reclamation, frame ownership,
+complete TX reclamation, and no invalid kernel descriptors inside XdpApp.
+TCP may recover from drops; these tests do not promise arbitrary-load zero drops.
+
+Only `Workers::start_tcp_pause` bypasses XdpApp, because deliberate reactor
+pausing is not part of the public API. It serves one connection per queue and
+reports accepted/closed bytes, a timer heartbeat, and queue/frame snapshots.
+Pause acknowledges that reactor polling has stopped while control remains
+responsive. Its Stop/Drained/Release exchange retains both ARP endpoints until
+both reactors stop. It has no generic multi-flow application or fault-injection
+commands. Startup/error/panic scenarios are consolidated in the public runner
+tests, including unavailable first/later queues, callback error/panic on either
+worker, and a peer-controller panic after traffic on both queues.
 
 Independent capture uses a forced/read-back-verified 32 MiB socket receive
 buffer, bypassing the host's lower `SO_RCVBUF` cap without changing any sysctl.
@@ -423,9 +442,9 @@ and fails if any capture packets were dropped.
 | Location | Responsibility |
 | --- | --- |
 | Existing `src/lib.rs` topology/namespace helpers | Opt-in raw and two-namespace TCP two-queue setup; retain current single-queue behavior |
-| Existing `src/multi_queue.rs`, `src/multi_queue/workers.rs`, and `src/multi_queue/tcp.rs` | Raw/TCP steering, wire verification, typed lifecycle/control, and worker-local TCP applications |
+| Existing `src/multi_queue.rs`, `src/multi_queue/workers.rs`, and `src/multi_queue/tcp.rs` | Steering, raw verification/worker controls, and a single-connection TCP reactor-pause fixture |
 | Existing `src/peer.rs` and `src/capture.rs` helpers | Linux peers, namespace-local steering/impairment, and independent wire validation |
-| Existing `tests/networking/multi_queue.rs` test module | Raw/TCP ingress and ownership, worker isolation, startup/error/panic cleanup |
+| Existing `tests/networking/multi_queue.rs` and `tests/networking/app.rs` | Public-runner TCP/ARP workloads and lifecycle; separate raw/pause manipulation tests |
 | Existing `xtask` and nextest integration profile | Archive build, privilege choice, serial case execution, deadlines, and invocation cleanup |
 
 These are modules in existing crates, not new binaries or a generic fixture

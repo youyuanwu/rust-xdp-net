@@ -1,18 +1,24 @@
 use std::{
     io::{Read, Write},
     net::Shutdown,
-    sync::Barrier,
+    sync::{Barrier, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use smoltcp::wire::{
-    ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol, Ipv4Address,
+    ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
+    Ipv4Address, Ipv4Cidr,
 };
-use xdp_net::{PacketSocket, XdpMode};
+use tokio::task::JoinSet;
+use xdp_net::{
+    PacketSocket, XdpApp, XdpMode,
+    tcp::{TcpListener, TcpOptions},
+};
 use xdp_net_test::{
-    MIB,
+    CLIENT, MIB, SERVER,
     capture::RawSocket,
     command,
     multi_queue::{self as support, PeerTraffic, TcpReport, TcpSteering, WorkerReport, Workers},
@@ -77,93 +83,126 @@ fn tcp_flow_affinity() -> Result<()> {
             .map(|index| (40000 + index, usize::from(index % 2)))
             .collect();
         let steering = TcpSteering::new(&flows)?;
-        let mut workers = Workers::start_tcp(network)?;
-        ensure!(
-            !command("ip", &["neigh", "show", "dev", "client0"])?.contains("192.0.2.2"),
-            "TCP test started with a populated neighbor cache"
-        );
-        // Worker 1 must resolve through a reply deliberately delivered to worker 0.
-        let first = peer::connect_from(40001)?;
-        let mut clients = vec![(40001, first)];
-        for (port, _) in &flows {
-            if *port != 40001 {
-                clients.push((*port, peer::connect_from(*port)?));
-            }
-        }
-        let zero = wait_tcp(&workers, 0, |tcp| tcp.accepted == 4)?;
-        let one = wait_tcp(&workers, 1, |tcp| tcp.accepted == 4)?;
-        ensure!(
-            zero.thread_id != one.thread_id
-                && zero.thread_id != thread::current().id()
-                && one.thread_id != thread::current().id(),
-            "TCP stacks do not have distinct owners"
-        );
-        ensure!(
-            zero.arp.forwarded > 0 && one.arp.received > 0,
-            "cross-queue ARP resolution was not exercised: {zero:?}; {one:?}"
-        );
-        let barrier = Barrier::new(clients.len());
-        thread::scope(|scope| {
-            let clients: Vec<_> = clients
-                .into_iter()
-                .map(|(port, stream)| {
-                    let barrier = &barrier;
-                    scope.spawn(move || {
-                        let data: Vec<_> = (0..MIB)
-                            .map(|offset| (offset as u8).wrapping_mul(31) ^ port as u8)
-                            .collect();
-                        barrier.wait();
-                        peer::transfer_stream(stream, &data, 4096, false)
-                    })
-                })
-                .collect();
-            let mut errors = Vec::new();
-            for client in clients {
-                match client.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => errors.push(format!("{error:#}")),
-                    Err(panic) => errors.push(format!("Linux client panicked: {panic:?}")),
+        let (ready, received) = mpsc::sync_channel(2);
+        let (reports, observed) = mpsc::sync_channel(2);
+        network.with_app(
+            XdpApp::new("server0", Ipv4Cidr::new(SERVER, 24)).queues([0, 1]).mode(XdpMode::Native),
+            |worker| {
+                let (ready, reports) = (ready.clone(), reports.clone());
+                async move {
+                    let mut listener = TcpListener::bind(&worker.reactor, 8000, 8, TcpOptions::default())?;
+                    ready.try_send(worker.queue_id)?;
+                    let mut tasks = JoinSet::new();
+                    let mut ports = Vec::with_capacity(4);
+                    let mut closed = 0;
+                    let mut timer = tokio::time::interval(Duration::from_millis(1));
+                    let (mut heartbeat, mut max_gap, mut last) = (0, Duration::ZERO, Instant::now());
+                    while closed < 4 {
+                        tokio::select! {
+                            _ = timer.tick() => {
+                                max_gap = max_gap.max(last.elapsed());
+                                last = Instant::now();
+                                heartbeat += 1;
+                            }
+                            stream = listener.accept(), if ports.len() < 4 => {
+                                let mut stream = stream?;
+                                let peer = stream.peer_addr()?;
+                                ensure!(*peer.ip() == CLIENT && (40000..40008).contains(&peer.port())
+                                    && u32::from(peer.port() % 2) == worker.queue_id && !ports.contains(&peer.port()),
+                                    "wrong or duplicate TCP tuple on queue {}: {peer}", worker.queue_id);
+                                ports.push(peer.port());
+                                tasks.spawn_local(async move {
+                                    let mut bytes = 0;
+                                    let mut buffer = [0; 4096];
+                                    loop {
+                                        let length = stream.read(&mut buffer).await?;
+                                        if length == 0 { break; }
+                                        stream.write_all(&buffer[..length]).await?;
+                                        bytes += length;
+                                    }
+                                    stream.close().await?;
+                                    ensure!(bytes == MIB, "incomplete flow {peer}: {bytes}");
+                                    Result::<()>::Ok(())
+                                });
+                            }
+                            result = tasks.join_next(), if !tasks.is_empty() => {
+                                result.context("missing flow")?.context("echo task panicked")??;
+                                closed += 1;
+                            }
+                        }
+                    }
+                    drop(listener);
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        while worker.reactor.socket_count() != 0 { tokio::task::yield_now().await; }
+                    }).await.context("TCP sockets did not close")?;
+                    let stats = worker.reactor.statistics();
+                    ensure!(ports.len() == 4 && heartbeat > 0 && max_gap < Duration::from_millis(500),
+                        "queue {} incomplete flow/timer progress", worker.queue_id);
+                    ensure!(stats.frames.rx_ready == 0 && stats.frames.rx_borrowed == 0,
+                        "queue {} retained received frames: {:?}", worker.queue_id, stats.frames);
+                    reports.try_send((worker.queue_id, thread::current().id(), stats.arp))?;
+                    Ok(())
                 }
-            }
-            ensure!(
-                errors.is_empty(),
-                "multi-queue clients failed: {}",
-                errors.join("; ")
-            );
-            Result::<()>::Ok(())
-        })?;
-        for queue in 0..2 {
-            wait_tcp(&workers, queue, |tcp| tcp.closed == 4)?;
-        }
+            },
+            |_| {
+                let first = received.recv_timeout(Duration::from_secs(3))?;
+                let second = received.recv_timeout(Duration::from_secs(3))?;
+                ensure!(first != second, "duplicate listener readiness");
+                ensure!(!command("ip", &["neigh", "show", "dev", "client0"])?.contains("192.0.2.2"),
+                    "TCP test started with a populated neighbor cache");
+                // Queue one must resolve through a reply delivered to queue zero.
+                let mut clients = vec![(40001, peer::connect_from(40001)?)];
+                for (port, _) in &flows {
+                    if *port != 40001 { clients.push((*port, peer::connect_from(*port)?)); }
+                }
+                let barrier = Barrier::new(clients.len());
+                thread::scope(|scope| {
+                    let clients: Vec<_> = clients.into_iter().map(|(port, stream)| {
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            let data: Vec<_> = (0..MIB)
+                                .map(|offset| (offset as u8).wrapping_mul(31) ^ port as u8).collect();
+                            barrier.wait();
+                            peer::transfer_stream(stream, &data, 4096, false)
+                        })
+                    }).collect();
+                    let mut errors = Vec::new();
+                    for client in clients {
+                        match client.join() {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => errors.push(format!("{error:#}")),
+                            Err(panic) => errors.push(format!("Linux client panicked: {panic:?}")),
+                        }
+                    }
+                    ensure!(errors.is_empty(), "multi-queue clients failed: {}", errors.join("; "));
+                    Result::<()>::Ok(())
+                })
+            },
+        )?;
         ensure!(
             steering.packets()?.iter().all(|count| *count > 0),
             "a TCP steering rule saw no traffic"
         );
-        let reports = workers.shutdown()?;
-        for report in &reports {
-            let tcp = report.tcp.context("missing final TCP report")?;
-            ensure!(
-                tcp.accepted == 4 && tcp.closed == 4 && tcp.bytes == 4 * MIB && tcp.sockets == 0,
-                "incomplete TCP worker accounting: {report:?}"
-            );
-            ensure!(
-                tcp.heartbeat > 0 && tcp.max_timer_gap < Duration::from_millis(500),
-                "TCP worker timer starved: {report:?}"
-            );
-            for flow in tcp.flows.iter().flatten() {
-                ensure!(
-                    flows.contains(&(flow.peer.port(), report.queue)) && flow.bytes == MIB,
-                    "TCP tuple changed owner or transferred wrong bytes: {flow:?}"
-                );
-            }
-        }
+        let mut reports = [
+            observed.recv_timeout(Duration::from_secs(3))?,
+            observed.recv_timeout(Duration::from_secs(3))?,
+        ];
+        reports.sort_by_key(|report| report.0);
         ensure!(
-            reports[0].arp.forwarded == reports[1].arp.received
-                && reports[1].arp.forwarded == 0
-                && reports[0].arp.received == 0
+            reports[0].0 == 0
+                && reports[1].0 == 1
+                && reports[0].1 != reports[1].1
                 && reports
                     .iter()
-                    .all(|report| report.arp.unexpected_queue == 0),
+                    .all(|report| report.1 != thread::current().id()),
+            "TCP stacks do not have distinct owners"
+        );
+        ensure!(
+            reports[0].2.forwarded > 0
+                && reports[0].2.forwarded == reports[1].2.received
+                && reports[1].2.forwarded == 0
+                && reports[0].2.received == 0
+                && reports.iter().all(|report| report.2.unexpected_queue == 0),
             "ARP producer/consumer accounting mismatch: {reports:?}"
         );
         network.capture().wait(|stats| {
@@ -181,7 +220,7 @@ fn tcp_flow_affinity() -> Result<()> {
 fn tcp_paused_worker_isolation() -> Result<()> {
     multi_queue_tcp_topology(|network| {
         let steering = TcpSteering::new(&[(41000, 0), (41001, 1)])?;
-        let mut workers = Workers::start_tcp(network)?;
+        let mut workers = Workers::start_tcp_pause(network)?;
         let mut waiting = peer::connect_from(41000)?;
         let active = peer::connect_from(41001)?;
         wait_tcp(&workers, 0, |tcp| tcp.accepted == 1)?;
@@ -239,61 +278,68 @@ fn tcp_paused_worker_isolation() -> Result<()> {
 fn tcp_unexpected_arp_queue() -> Result<()> {
     multi_queue_tcp_topology(|network| {
         let _steering = TcpSteering::new(&[(42000, 0)])?;
-        let mut workers = Workers::start_tcp(network)?;
-        command(
-            "tc",
-            &[
-                "filter", "delete", "dev", "client0", "parent", "1:", "pref", "1",
-            ],
-        )?;
-        command(
-            "tc",
-            &[
-                "filter",
-                "add",
-                "dev",
-                "client0",
-                "parent",
-                "1:",
-                "protocol",
-                "arp",
-                "pref",
-                "1",
-                "matchall",
-                "action",
-                "skbedit",
-                "queue_mapping",
-                "1",
-            ],
-        )?;
-        let peer = RawSocket::packet()?;
-        let mut bytes = [0; 60];
-        let mut frame = EthernetFrame::new_unchecked(&mut bytes[..]);
-        frame.set_dst_addr(EthernetAddress::BROADCAST);
-        frame.set_src_addr(EthernetAddress([2, 0, 0, 0, 0, 1]));
-        frame.set_ethertype(EthernetProtocol::Arp);
-        ArpRepr::EthernetIpv4 {
-            operation: ArpOperation::Request,
-            source_hardware_addr: frame.src_addr(),
-            source_protocol_addr: Ipv4Address::new(192, 0, 2, 1),
-            target_hardware_addr: EthernetAddress([0; 6]),
-            target_protocol_addr: Ipv4Address::new(192, 0, 2, 2),
-        }
-        .emit(&mut ArpPacket::new_unchecked(frame.payload_mut()));
-        peer.send(&bytes)?;
-        let started = Instant::now();
-        loop {
-            if workers.check().is_err() {
-                break;
-            }
-            ensure!(
-                started.elapsed() < Duration::from_secs(3),
-                "unexpected-queue ARP did not fail the worker group"
-            );
-            thread::yield_now();
-        }
-        let error = workers
-            .shutdown()
+        let (ready, received) = mpsc::sync_channel(2);
+        let error = network
+            .with_app(
+                XdpApp::new("server0", Ipv4Cidr::new(SERVER, 24))
+                    .queues([0, 1])
+                    .mode(XdpMode::Native),
+                |worker| {
+                    let ready = ready.clone();
+                    async move {
+                        ready.try_send(worker.queue_id)?;
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                },
+                |_| {
+                    let first = received.recv_timeout(Duration::from_secs(3))?;
+                    let second = received.recv_timeout(Duration::from_secs(3))?;
+                    ensure!(first != second, "duplicate worker readiness");
+                    command(
+                        "tc",
+                        &[
+                            "filter", "delete", "dev", "client0", "parent", "1:", "pref", "1",
+                        ],
+                    )?;
+                    command(
+                        "tc",
+                        &[
+                            "filter",
+                            "add",
+                            "dev",
+                            "client0",
+                            "parent",
+                            "1:",
+                            "protocol",
+                            "arp",
+                            "pref",
+                            "1",
+                            "matchall",
+                            "action",
+                            "skbedit",
+                            "queue_mapping",
+                            "1",
+                        ],
+                    )?;
+                    let peer = RawSocket::packet()?;
+                    let mut bytes = [0; 60];
+                    let mut frame = EthernetFrame::new_unchecked(&mut bytes[..]);
+                    frame.set_dst_addr(EthernetAddress::BROADCAST);
+                    frame.set_src_addr(EthernetAddress([2, 0, 0, 0, 0, 1]));
+                    frame.set_ethertype(EthernetProtocol::Arp);
+                    ArpRepr::EthernetIpv4 {
+                        operation: ArpOperation::Request,
+                        source_hardware_addr: frame.src_addr(),
+                        source_protocol_addr: Ipv4Address::new(192, 0, 2, 1),
+                        target_hardware_addr: EthernetAddress([0; 6]),
+                        target_protocol_addr: Ipv4Address::new(192, 0, 2, 2),
+                    }
+                    .emit(&mut ArpPacket::new_unchecked(frame.payload_mut()));
+                    peer.send(&bytes)?;
+                    Ok(())
+                },
+            )
             .err()
             .context("unexpected-queue ARP reported success")?;
         ensure!(
@@ -301,96 +347,8 @@ fn tcp_unexpected_arp_queue() -> Result<()> {
             "unexpected-queue ARP cause was lost: {error:#}"
         );
         ensure!(
-            workers.shutdown().is_err(),
-            "ARP contract failure was forgotten"
-        );
-        ensure!(
             support::tcp_program_id(network)?.is_none(),
             "ARP contract failure left XDP attached"
-        );
-        Ok(())
-    })
-}
-
-#[test]
-fn tcp_worker_startup_rollback() -> Result<()> {
-    // Kernel XSK pool release is deferred; use fresh interfaces for each injection.
-    for queue in 0..2 {
-        multi_queue_tcp_topology(|network| {
-            let error = Workers::start_tcp_failing(network, queue)
-                .err()
-                .context("TCP startup failure not injected")?;
-            ensure!(
-                format!("{error:#}")
-                    .contains(&format!("injected queue {queue} TCP startup failure")),
-                "wrong TCP startup failure: {error:#}"
-            );
-            ensure!(
-                support::tcp_program_id(network)?.is_none(),
-                "failed TCP startup left XDP attached"
-            );
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-#[test]
-fn tcp_worker_failure_cleanup() -> Result<()> {
-    for queue in 0..2 {
-        multi_queue_tcp_topology(|network| {
-            let mut workers = Workers::start_tcp(network)?;
-            ensure!(
-                workers.fail(queue).is_err(),
-                "TCP worker failure not surfaced"
-            );
-            let error = workers
-                .shutdown()
-                .err()
-                .context("failed TCP group reported success")?;
-            ensure!(
-                format!("{error:#}").contains(&format!("injected queue {queue} worker failure")),
-                "TCP worker cause lost: {error:#}"
-            );
-            ensure!(
-                workers.shutdown().is_err(),
-                "TCP worker failure was forgotten"
-            );
-            ensure!(
-                support::tcp_program_id(network)?.is_none(),
-                "failed TCP group left XDP attached"
-            );
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-#[test]
-fn tcp_worker_panic_cleanup() -> Result<()> {
-    multi_queue_tcp_topology(|network| {
-        let _steering = TcpSteering::new(&[(43000, 0), (43001, 1)])?;
-        let mut exercised = false;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let workers = Workers::start_tcp(network).expect("start TCP cleanup workers");
-            for queue in 0..2 {
-                let stream =
-                    peer::connect_from(43000 + queue as u16).expect("connect TCP cleanup peer");
-                peer::transfer_stream(stream, b"cleanup-after-panic", 4096, false)
-                    .expect("verify TCP cleanup traffic");
-                wait_tcp(&workers, queue, |tcp| tcp.closed == 1)
-                    .expect("account for TCP cleanup traffic");
-            }
-            exercised = true;
-            panic!("deliberate TCP cleanup probe");
-        }));
-        ensure!(
-            exercised && result.is_err(),
-            "TCP cleanup probe failed before completing traffic"
-        );
-        ensure!(
-            support::tcp_program_id(network)?.is_none(),
-            "TCP panic left XDP attached"
         );
         Ok(())
     })

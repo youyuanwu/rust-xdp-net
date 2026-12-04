@@ -20,14 +20,16 @@ use nix::{
 use serde_json::Value;
 use std::{
     fs::File,
+    future::Future,
     net::Ipv4Addr,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
+use xdp_net::{ShutdownHandle, WorkerContext, XdpApp};
 
 pub const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 pub const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -94,6 +96,14 @@ fn check_queues(namespace: &str, interface: &str, queues: u32) -> Result<()> {
 }
 
 struct NamespaceGuard(Option<File>);
+
+struct StopAppOnDrop(ShutdownHandle);
+
+impl Drop for StopAppOnDrop {
+    fn drop(&mut self) {
+        self.0.request();
+    }
+}
 
 impl NamespaceGuard {
     fn enter(name: &str) -> Result<Self> {
@@ -297,14 +307,69 @@ impl Network {
     }
 
     pub fn run(&self, mode: Mode) -> Result<()> {
+        self.run_in_server(|| async_tcp::run(mode, None))
+            .map(|_| ())
+    }
+
+    /// Run a callback on a thread in the isolated server namespace and join it.
+    pub fn run_in_server<T: Send>(&self, run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
         let namespace = self.server.clone();
-        thread::spawn(move || {
-            let _entered = NamespaceGuard::enter(&namespace)?;
-            async_tcp::run(mode, None)
+        thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let _entered = NamespaceGuard::enter(&namespace)?;
+                    run()
+                })
+                .join()
+                .map_err(|panic| anyhow::anyhow!("network worker panicked: {panic:?}"))?
         })
-        .join()
-        .map_err(|panic| anyhow::anyhow!("network worker panicked: {panic:?}"))??;
-        Ok(())
+    }
+
+    /// Run the public application runner beside a Linux peer, stopping it on peer
+    /// errors or panic and preserving both peer and runner failures.
+    pub fn with_app<F, Fut>(
+        &self,
+        app: XdpApp,
+        factory: F,
+        peer: impl FnOnce(&ShutdownHandle) -> Result<()>,
+    ) -> Result<()>
+    where
+        F: Fn(WorkerContext) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<()>>,
+    {
+        let shutdown = app.shutdown_handle();
+        thread::scope(|scope| {
+            let task = scope.spawn(|| self.run_in_server(|| app.run(factory)));
+            let _stop = StopAppOnDrop(shutdown.clone());
+            let result = peer(&shutdown);
+            if result.is_err() {
+                shutdown.request();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !task.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let finished = task.is_finished();
+            if !finished {
+                shutdown.request();
+            }
+            let worker = task
+                .join()
+                .map_err(|panic| anyhow::anyhow!("runner thread panicked: {panic:?}"))?;
+            match (result, worker) {
+                (Err(peer), Err(worker)) => {
+                    Err(worker.context(format!("peer also failed: {peer:#}")))
+                }
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Ok(()), Ok(())) => {
+                    ensure!(
+                        finished,
+                        "XdpApp did not finish after its applications or shutdown request"
+                    );
+                    Ok(())
+                }
+            }
+        })
     }
 
     fn finish(&mut self) -> Result<()> {

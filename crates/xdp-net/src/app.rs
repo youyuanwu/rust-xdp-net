@@ -1,0 +1,448 @@
+//! Optional Tokio runner for applications with one thread-local stack per queue.
+
+use std::{
+    any::Any,
+    ffi::CString,
+    future::Future,
+    io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use smoltcp::{
+    iface::{Config, Interface},
+    time::Instant as StackInstant,
+    wire::{EthernetAddress, Ipv4Cidr},
+};
+use tokio::{sync::watch, task::LocalSet};
+
+use crate::{
+    POOL_SIZE, XdpDevice, XdpMode,
+    arp::ArpFanout,
+    runtime::{Reactor, ReactorHandle},
+};
+
+const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Thread-safe, cloneable group shutdown request and notification.
+///
+/// The runner installs no process signal handlers. Requesting shutdown cancels
+/// unfinished application futures and aborts remaining sockets; it is not an
+/// application-level graceful-drain protocol. This is not async-signal-safe.
+#[derive(Clone, Debug)]
+pub struct ShutdownHandle {
+    requested: watch::Sender<bool>,
+}
+
+impl Default for ShutdownHandle {
+    fn default() -> Self {
+        Self {
+            requested: watch::channel(false).0,
+        }
+    }
+}
+
+impl ShutdownHandle {
+    pub fn request(&self) {
+        self.requested.send_replace(true);
+    }
+
+    pub fn is_requested(&self) -> bool {
+        *self.requested.borrow()
+    }
+
+    /// Wait for a request, including one made before this future is polled.
+    ///
+    /// Do not rely on asynchronous cleanup after notification: the runner also
+    /// cancels unfinished callbacks. Finish protocol-specific draining before
+    /// requesting group shutdown if it is required.
+    pub async fn cancelled(&self) {
+        self.requested
+            .subscribe()
+            .wait_for(|requested| *requested)
+            .await
+            .expect("this handle retains a sender");
+    }
+}
+
+/// Construct application sockets/futures inside this queue's owning thread.
+///
+/// This context and TCP handles remain thread-local. `spawn_local` is available;
+/// await application tasks before returning if they must complete. Tasks still
+/// running at group shutdown are cancelled with their worker's LocalSet.
+pub struct WorkerContext {
+    pub queue_id: u32,
+    pub reactor: ReactorHandle,
+    pub shutdown: ShutdownHandle,
+}
+
+/// Configures a dedicated interface and runs one application callback per queue.
+///
+/// Defaults to queue zero, generic XDP, and AF_XDP copy mode. Multiple queues
+/// require queue zero and all network ARP on that queue. Stable ingress steering
+/// is a deployment prerequisite; this runner configures neither RSS nor TC.
+pub struct XdpApp {
+    interface: String,
+    address: Ipv4Cidr,
+    queues: Vec<u32>,
+    mode: XdpMode,
+    shutdown: ShutdownHandle,
+}
+
+impl XdpApp {
+    pub fn new(interface: impl Into<String>, address: Ipv4Cidr) -> Self {
+        Self {
+            interface: interface.into(),
+            address,
+            queues: vec![0],
+            mode: XdpMode::Generic,
+            shutdown: ShutdownHandle::default(),
+        }
+    }
+
+    pub fn queues(mut self, queues: impl IntoIterator<Item = u32>) -> Self {
+        self.queues = queues.into_iter().collect();
+        self
+    }
+
+    pub fn mode(mut self, mode: XdpMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.queues.is_empty(), "at least one queue is required");
+        ensure!(
+            self.queues.len() == 1 || self.queues.contains(&0),
+            "multiple queues require queue 0"
+        );
+        for (index, queue) in self.queues.iter().enumerate() {
+            ensure!(
+                !self.queues[..index].contains(queue),
+                "duplicate queue {queue}"
+            );
+        }
+        let address = self.address.address();
+        ensure!(
+            !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_broadcast()
+                && !address.is_loopback(),
+            "expected a unicast, non-loopback service address"
+        );
+        Ok(())
+    }
+
+    /// Block until every callback finishes, a shutdown is requested, or a worker fails.
+    ///
+    /// Each worker owns a current-thread Tokio runtime and LocalSet. The factory
+    /// is shared between workers, but its future need not be `Send`. It is called
+    /// only after all queue-local stacks are prepared; application listener
+    /// readiness remains the application's responsibility.
+    ///
+    /// A successful callback does not stop its reactor until group shutdown, so
+    /// queue zero can continue serving ARP. Errors/panics stop the entire group
+    /// and are returned with queue context. When all callbacks finish normally,
+    /// their sockets get up to three seconds to close before TX is drained.
+    /// Explicit shutdown cancels unfinished callbacks and aborts sockets. Local
+    /// tasks are dropped and workers joined in either case.
+    ///
+    /// Use a dedicated interface, never the host uplink. No gateway is configured.
+    /// Multi-queue active connects remain unsupported. A worker that cannot start
+    /// has a five-second readiness deadline. After shutdown is requested, a
+    /// five-second join deadline aborts the process rather than detaching a live
+    /// AF_XDP owner, including when user code blocks a worker indefinitely.
+    pub fn run<F, Fut>(self, factory: F) -> Result<()>
+    where
+        F: Fn(WorkerContext) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<()>>,
+    {
+        self.validate()?;
+        ensure!(
+            !self.shutdown.is_requested(),
+            "shutdown was requested before startup"
+        );
+        let mac = interface_mac(&self.interface)?;
+        ensure!(mac.is_unicast(), "interface MAC must be unicast");
+        let fanouts = if self.queues.len() > 1 {
+            ArpFanout::new(&self.queues)?
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            vec![None]
+        };
+        let group = Group {
+            shutdown: self.shutdown.clone(),
+            started: watch::channel(false).0,
+            completed: AtomicUsize::new(0),
+            drained: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        };
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let startup = (|| -> Result<()> {
+                for (&queue, fanout) in self.queues.iter().zip(fanouts) {
+                    let (ready, received) = mpsc::sync_channel(1);
+                    let (app, group, factory) = (&self, &group, &factory);
+                    let worker = thread::Builder::new()
+                        .name(format!("xdp-{queue}"))
+                        .spawn_scoped(scope, move || {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    worker(app, queue, mac, fanout, ready, group, factory)
+                                }))
+                                .map_err(panic_error)
+                                .and_then(|result| result);
+                            if result.is_err() {
+                                group.failed.store(true, Ordering::SeqCst);
+                                group.shutdown.request();
+                            }
+                            group.drained.fetch_add(1, Ordering::SeqCst);
+                            // Retain ARP endpoints until every reactor has stopped.
+                            while group.drained.load(Ordering::SeqCst) < app.queues.len()
+                                && !group.failed.load(Ordering::SeqCst)
+                            {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            result.map(drop)
+                        })?;
+                    workers.push((queue, worker));
+                    received
+                        .recv_timeout(WORKER_TIMEOUT)
+                        .with_context(|| format!("queue {queue} did not become ready"))?;
+                }
+                group.started.send_replace(true);
+                Ok(())
+            })();
+            let mut errors = Vec::new();
+            if let Err(error) = startup {
+                errors.push(format!("startup: {error:#}"));
+                group.failed.store(true, Ordering::SeqCst);
+                group.shutdown.request();
+            }
+            while !group.shutdown.is_requested() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let deadline = Instant::now() + WORKER_TIMEOUT;
+            while workers.iter().any(|(_, worker)| !worker.is_finished()) {
+                if Instant::now() >= deadline {
+                    eprintln!(
+                        "XdpApp worker failed to stop; aborting rather than detaching a live AF_XDP owner"
+                    );
+                    std::process::abort();
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            for (queue, worker) in workers {
+                if let Err(error) = worker.join().map_err(panic_error).and_then(|result| result) {
+                    errors.push(format!("queue {queue}: {error:#}"));
+                }
+            }
+            ensure!(
+                errors.is_empty(),
+                "XDP application failed: {}",
+                errors.join("; ")
+            );
+            Ok(())
+        })
+    }
+}
+
+struct Group {
+    shutdown: ShutdownHandle,
+    started: watch::Sender<bool>,
+    completed: AtomicUsize,
+    drained: AtomicUsize,
+    failed: AtomicBool,
+}
+
+fn interface_mac(interface: &str) -> Result<EthernetAddress> {
+    let name = CString::new(interface).context("invalid interface name")?;
+    ensure!(
+        name.as_bytes_with_nul().len() <= libc::IFNAMSIZ,
+        "interface name is too long"
+    );
+    // SAFETY: this creates a fresh descriptor exclusively owned below.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    ensure!(
+        fd >= 0,
+        "create interface query socket: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: fd was created successfully and ownership has not been transferred.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: ifreq's C fields permit zero initialization before setting its name.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (destination, source) in request.ifr_name.iter_mut().zip(name.as_bytes_with_nul()) {
+        *destination = *source as libc::c_char;
+    }
+    // Unlike sysfs mounts, this query follows the calling thread's network namespace.
+    // SAFETY: request is initialized and writable with the matching ioctl ABI.
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFHWADDR, &mut request) };
+    ensure!(
+        result == 0,
+        "query MAC on {interface}: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: SIOCGIFHWADDR initialized the hardware-address union member.
+    let address = unsafe { request.ifr_ifru.ifru_hwaddr };
+    ensure!(
+        address.sa_family == libc::ARPHRD_ETHER,
+        "{interface} is not Ethernet"
+    );
+    Ok(EthernetAddress(std::array::from_fn(|index| {
+        address.sa_data[index] as u8
+    })))
+}
+
+fn panic_error(payload: Box<dyn Any + Send>) -> anyhow::Error {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload");
+    anyhow::anyhow!("worker panicked: {message}")
+}
+
+fn worker<F, Fut>(
+    app: &XdpApp,
+    queue: u32,
+    mac: EthernetAddress,
+    fanout: Option<ArpFanout>,
+    ready: SyncSender<()>,
+    group: &Group,
+    factory: &F,
+) -> Result<XdpDevice>
+where
+    F: Fn(WorkerContext) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let (device, handle) = {
+        let local = LocalSet::new();
+        runtime.block_on(local.run_until(async {
+            let mut device = XdpDevice::open_on_queue(&app.interface, queue, app.mode)?;
+            if let Some(fanout) = fanout {
+                device = device.with_arp_fanout(fanout)?;
+            }
+            let mut config = Config::new(mac.into());
+            config.random_seed =
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64 ^ u64::from(queue);
+            let mut interface = Interface::new(config, &mut device, StackInstant::ZERO);
+            interface.update_ip_addrs(|addresses| {
+                addresses
+                    .push(app.address.into())
+                    .expect("one address fits");
+            });
+            let reactor = Reactor::new(device, interface);
+            let handle = reactor.handle();
+            let context = WorkerContext {
+                queue_id: queue,
+                reactor: handle.clone(),
+                shutdown: group.shutdown.clone(),
+            };
+            ready.try_send(())?;
+            let application = async {
+                let work = async {
+                    group
+                        .started
+                        .subscribe()
+                        .wait_for(|started| *started)
+                        .await
+                        .context("startup gate disconnected")?;
+                    factory(context).await?;
+                    if group.completed.fetch_add(1, Ordering::SeqCst) + 1 == app.queues.len() {
+                        group.shutdown.request();
+                    }
+                    group.shutdown.cancelled().await;
+                    Ok::<(), anyhow::Error>(())
+                };
+                tokio::select! {
+                    biased;
+                    result = work => result?,
+                    () = group.shutdown.cancelled() => {}
+                }
+                if group.completed.load(Ordering::SeqCst) == app.queues.len() {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        while handle.socket_count() != 0 {
+                            crate::runtime::yield_now().await;
+                        }
+                    })
+                    .await
+                    .context("application finished but TCP sockets did not close")?;
+                }
+                handle.shutdown();
+                Ok::<(), anyhow::Error>(())
+            };
+            let driving = async {
+                let device = reactor.run().await?;
+                ensure!(
+                    group.shutdown.is_requested(),
+                    "reactor stopped before group shutdown"
+                );
+                Ok::<_, anyhow::Error>(device)
+            };
+            let (device, ()) = tokio::try_join!(driving, application)?;
+            Ok::<_, anyhow::Error>((device, handle))
+        }))?
+    };
+    ensure!(
+        handle.socket_count() == 0,
+        "queue {queue} retained TCP sockets after local task cancellation"
+    );
+    let socket = device.packet_socket();
+    let frames = socket.frame_counts();
+    ensure!(
+        frames.tx_free == POOL_SIZE
+            && frames.tx_reserved == 0
+            && frames.tx_pending == 0
+            && frames.tx_in_flight == 0
+            && frames.rx_borrowed == 0
+            && frames.rx_refill + frames.rx_kernel + frames.rx_ready == POOL_SIZE,
+        "queue {queue} incomplete frame ownership recovery: {frames:?}"
+    );
+    let counters = socket.counters();
+    ensure!(
+        counters.tx_queued == counters.tx_submitted
+            && counters.tx_submitted == counters.tx_completed,
+        "queue {queue} incomplete TX reclamation: {counters:?}"
+    );
+    let kernel = socket.kernel_statistics()?;
+    ensure!(
+        kernel.rx_invalid_descs() == 0 && kernel.tx_invalid_descs() == 0,
+        "queue {queue} invalid descriptors: {kernel:?}"
+    );
+    Ok(device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_queue_selection_fails_before_interface_lookup() {
+        for (queues, expected) in [
+            (vec![], "at least one queue"),
+            (vec![0, 0], "duplicate queue"),
+            (vec![1, 2], "require queue 0"),
+        ] {
+            let result = XdpApp::new("nonexistent", "192.0.2.2/24".parse().unwrap())
+                .queues(queues)
+                .run(|_| async { Ok(()) });
+            assert!(format!("{:#}", result.unwrap_err()).contains(expected));
+        }
+    }
+}

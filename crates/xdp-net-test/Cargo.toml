@@ -22,7 +22,7 @@ serde_json.workspace = true
 smoltcp.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-xdp-net.workspace = true
+xdp-net = { workspace = true, features = ["tokio"] }
 
 [[test]]
 name = "networking"
