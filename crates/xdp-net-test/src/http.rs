@@ -14,7 +14,7 @@ use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, serv
 use hyper_util::rt::TokioIo;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-use super::{MIB, capture, peer};
+use super::MIB;
 
 pub(super) async fn connection(stream: xdp_net::tcp::TcpStream) -> Result<usize> {
     let received = Rc::new(Cell::new(0));
@@ -44,7 +44,7 @@ pub(super) async fn connection(stream: xdp_net::tcp::TcpStream) -> Result<usize>
     Ok(received.get())
 }
 
-fn exchange(
+pub fn exchange(
     stream: &mut BufReader<TcpStream>,
     payload: &[u8],
     close: bool,
@@ -108,41 +108,4 @@ fn exchange(
         );
     }
     Ok(())
-}
-
-pub(super) fn keep_alive() -> Result<()> {
-    let stream = peer::connect()?;
-    capture::option(&stream, libc::SOL_SOCKET, libc::SO_RCVBUF, &4096i32)?;
-    let mut stream = BufReader::new(stream);
-    exchange(&mut stream, b"HTTP over AF_XDP", false, false)?;
-    exchange(&mut stream, b"", false, false)?;
-    let body: Vec<_> = (0..MIB).map(|offset| offset as u8).collect();
-    exchange(&mut stream, &body, true, true)
-}
-
-pub(super) fn concurrent() -> Result<()> {
-    thread::scope(|scope| {
-        let clients: Vec<_> = (0..8)
-            .map(|index| {
-                scope.spawn(move || {
-                    let mut stream = BufReader::new(peer::connect()?);
-                    exchange(&mut stream, &vec![index; 65536], true, false)
-                })
-            })
-            .collect();
-        let mut errors = Vec::new();
-        for client in clients {
-            let result = client
-                .join()
-                .map_err(|panic| anyhow::anyhow!("HTTP client panicked: {panic:?}"))?;
-            if let Err(error) = result {
-                errors.push(error);
-            }
-        }
-        ensure!(
-            errors.is_empty(),
-            "concurrent HTTP clients failed: {errors:?}"
-        );
-        Ok(())
-    })
 }

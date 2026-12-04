@@ -29,7 +29,7 @@ keeping the kernel-peer tests as interoperability gates.
 
 The [packet-I/O library](../crates/xdp-net/src/lib.rs),
 [packet test helpers](../crates/xdp-net-test/src/packets.rs), and
-[Rust integration cases](../crates/xdp-net-test/tests/networking.rs) already demonstrate:
+[Rust integration cases](../crates/xdp-net-test/tests/networking/raw.rs) already demonstrate:
 
 - AF_XDP socket creation through xsk-rs/libxdp.
 - Generic/SKB XDP redirection and explicitly selected AF_XDP copy mode.
@@ -51,7 +51,7 @@ lease recovery during unwinding.
 
 The [smoltcp device adapter](../crates/xdp-net/src/device.rs),
 [synchronous TCP helpers](../crates/xdp-net-test/src/sync_tcp.rs), and
-[kernel-peer Rust cases](../crates/xdp-net-test/tests/networking.rs) additionally demonstrate:
+[kernel-peer Rust cases](../crates/xdp-net-test/tests/networking/sync_tcp.rs) additionally demonstrate:
 
 - Paired RX/TX token reservation without consuming RX under TX backpressure,
   with unused TX reservations returned on drop or unwinding.
@@ -76,7 +76,7 @@ The [reactor](../crates/xdp-net/src/runtime.rs),
 [async TCP API](../crates/xdp-net/src/tcp.rs), and
 [Tokio LocalSet helpers](../crates/xdp-net-test/src/async_tcp.rs) now pass all
 the kernel-peer scenarios through futures-io traits. The
-[async Rust cases](../crates/xdp-net-test/tests/networking.rs) additionally verify:
+[async Rust cases](../crates/xdp-net-test/tests/networking/async_tcp.rs) additionally verify:
 
 - Partial writes, pending read/write/flush wakeups, EOF versus reset, and
   receiving a full response after local write-half close.
@@ -168,8 +168,13 @@ xsk-rs -> libxdp-sys -> libxdp/libbpf -> Linux AF_XDP
 ### Dependency and crate boundaries
 
 - Keep three workspace crates: `xdp-net` for the production library,
-  `xdp-net-test` for a test-support library under `src/` and thin integration
-  cases under `tests/`, and `xtask` for nextest archive building and supervision.
+  `xdp-net-test` for reusable test infrastructure under `src/` and scenario
+  steps/assertions in integration modules under `tests/networking/`, and `xtask` for nextest
+  archive building and supervision. Explicit synchronous and async TCP tests
+  call shared scenario functions parameterized by backend; there are no
+  test-generation macros or scenario dispatchers. A small `main.rs` includes
+  raw, harness, HTTP, synchronous TCP, async TCP, and shared TCP-scenario modules
+  in one feature-gated `networking` test target.
   Test helpers have no standalone CLI wrappers or stdin/stdout control path.
 - Keep reusable packet I/O in `xdp-net` and add the smoltcp adapter there.
 - Use xsk-rs rather than adding a new bindgen/sys crate. It already provides

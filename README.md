@@ -16,9 +16,14 @@ See the [design](docs/Design.md) for the architecture.
 
 Integration tests run Rust code in-process with typed readiness/shutdown
 channels and reports. Packet, synchronous TCP, and async TCP helpers are
-modules in the `xdp-net-test` library under `src/`, imported by the integration
-tests under `tests/`, not separate crates or CLI binaries. They call
-`xdp-net` directly and do not require Python or stdin/stdout control plumbing.
+modules in the `xdp-net-test` library under `src/`, not separate crates or CLI
+binaries. Scenario steps and assertions live in modules under `tests/networking/` as
+ordinary Rust tests, with shared scenario functions parameterized by backend
+and explicit tests for synchronous and async TCP. There are no test-generation
+macros or scenario dispatchers. A small `main.rs` includes the modules as one
+`networking` test binary. Tests reuse the library's topology,
+server, capture, and peer helpers, which call `xdp-net` directly and do not
+require Python or stdin/stdout control plumbing.
 
 ## Prerequisites
 
@@ -109,7 +114,7 @@ Archives are platform-specific, not universally portable executables.
 ## What the tests verify
 
 All 30 cases are defined in
-[the Rust integration target](crates/xdp-net-test/tests/networking.rs).
+[the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
 independent Linux kernel peer:

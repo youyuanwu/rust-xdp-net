@@ -1,6 +1,6 @@
 use super::{
     MIB, SERVER,
-    capture::{self, Capture, RawSocket},
+    capture::{self, RawSocket},
     command,
 };
 use anyhow::{Context, Result, ensure};
@@ -10,7 +10,7 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -203,31 +203,6 @@ impl Drop for Impairment {
     }
 }
 
-pub fn ack_loss(capture: &Capture) -> Result<()> {
-    let mut peer = connect()?;
-    let port = peer.local_addr()?.port();
-    thread::sleep(Duration::from_millis(50));
-    let before = capture.stats()?.repeated.get(&port).copied().unwrap_or(0);
-    let mut impairment = Impairment::new("acks")?;
-    let packet = b"verify-smoltcp-retransmission".repeat(16);
-    peer.write_all(&packet)?;
-    let mut reply = vec![0; packet.len()];
-    peer.read_exact(&mut reply)?;
-    ensure!(reply == packet, "ACK-loss echo corruption");
-    capture.wait(|stats| stats.repeated.get(&port).copied().unwrap_or(0) > before)?;
-    ensure!(
-        impairment.stats()?.1 > 0,
-        "ACK impairment dropped no packets"
-    );
-    impairment.finish()?;
-    peer.shutdown(Shutdown::Write)?;
-    ensure!(
-        peer.read(&mut [0])? == 0,
-        "duplicate bytes delivered after retransmission"
-    );
-    Ok(())
-}
-
 pub fn serve_linux(listener: TcpListener, defer_echo: bool) -> Result<()> {
     listener.set_nonblocking(true)?;
     let started = Instant::now();
@@ -278,39 +253,54 @@ pub fn serve_linux(listener: TcpListener, defer_echo: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn flood() -> Result<()> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let count = Arc::new(AtomicUsize::new(0));
-    let (stopped, sent) = (stop.clone(), count.clone());
-    let flood = thread::spawn(move || -> Result<()> {
+pub struct Flood {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<Result<usize>>>,
+}
+
+impl Flood {
+    pub fn start() -> Result<Self> {
         let socket = RawSocket::packet()?;
-        let mut packet = [0; 60];
-        packet[..14].copy_from_slice(&[2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x88, 0xb6]);
-        while !stopped.load(Ordering::SeqCst) {
-            for _ in 0..32 {
-                socket.send(&packet)?;
-                sent.fetch_add(1, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = thread::spawn(move || {
+            let mut sent = 0;
+            let mut packet = [0; 60];
+            packet[..14].copy_from_slice(&[2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x88, 0xb6]);
+            while !stopped.load(Ordering::SeqCst) {
+                for _ in 0..32 {
+                    socket.send(&packet)?;
+                    sent += 1;
+                }
+                thread::sleep(Duration::from_millis(1));
             }
-            thread::sleep(Duration::from_millis(1));
+            Ok(sent)
+        });
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn finish(&mut self) -> Result<usize> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread
+            .take()
+            .context("flood sender already joined")?
+            .join()
+            .map_err(|panic| anyhow::anyhow!("flood sender panicked: {panic:?}"))?
+    }
+}
+
+impl Drop for Flood {
+    fn drop(&mut self) {
+        if self.thread.is_some()
+            && let Err(error) = self.finish()
+        {
+            eprintln!("flood shutdown failed: {error:#}");
+            if !thread::panicking() {
+                panic!("flood shutdown failed");
+            }
         }
-        Ok(())
-    });
-    let result = (|| -> Result<()> {
-        for _ in 0..8 {
-            transfer(&vec![42; 65536], 4096, false)?;
-        }
-        thread::sleep(Duration::from_millis(50));
-        Ok(())
-    })();
-    stop.store(true, Ordering::SeqCst);
-    let flooded = flood
-        .join()
-        .map_err(|panic| anyhow::anyhow!("flood sender panicked: {panic:?}"))?;
-    result?;
-    flooded?;
-    ensure!(
-        count.load(Ordering::SeqCst) >= 256,
-        "insufficient flood traffic"
-    );
-    Ok(())
+    }
 }

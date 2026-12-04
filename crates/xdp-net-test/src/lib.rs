@@ -1,14 +1,14 @@
 //! Privileged AF_XDP integration-test support.
 //!
-//! Case helpers exercise `xdp-net` against isolated raw-packet or Linux TCP peers.
+//! Reusable topology, server, capture, and peer helpers for the integration tests.
 //! They require root/network privileges; use the prebuilt nextest archive runner.
 
 mod async_tcp;
-mod capture;
-mod http;
+pub mod capture;
+pub mod http;
 mod packet;
-mod packets;
-mod peer;
+pub mod packets;
+pub mod peer;
 mod sync_tcp;
 
 use anyhow::{Context, Result, ensure};
@@ -20,14 +20,13 @@ use nix::{
 use serde_json::Value;
 use std::{
     fs::File,
-    io::{Read, Write},
-    net::{Ipv4Addr, Shutdown, TcpListener},
+    net::Ipv4Addr,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -35,7 +34,7 @@ pub const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 pub const MIB: usize = 1024 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-fn command(program: &str, args: &[&str]) -> Result<String> {
+pub fn command(program: &str, args: &[&str]) -> Result<String> {
     let output = std::process::Command::new("timeout")
         .args(["--signal=TERM", "--kill-after=2s", "10s", program])
         .args(args)
@@ -83,7 +82,7 @@ impl Drop for NamespaceGuard {
     }
 }
 
-struct Network {
+pub struct Network {
     namespaces: Vec<String>,
     entered: Option<NamespaceGuard>,
     capture: Option<Capture>,
@@ -91,7 +90,7 @@ struct Network {
 }
 
 impl Network {
-    fn new(raw: bool) -> Result<Self> {
+    pub fn new(raw: bool) -> Result<Self> {
         ensure!(
             Uid::effective().is_root(),
             "use cargo run -p xtask; only compiled integration tests need sudo"
@@ -234,8 +233,23 @@ impl Network {
         Ok(network)
     }
 
-    fn capture(&self) -> &Capture {
+    pub fn capture(&self) -> &Capture {
         self.capture.as_ref().expect("TCP topology has capture")
+    }
+
+    pub fn namespace_names(&self) -> &[String] {
+        &self.namespaces
+    }
+
+    pub fn run(&self, backend: Backend, mode: Mode) -> Result<()> {
+        let namespace = self.server.clone();
+        thread::spawn(move || {
+            let _entered = NamespaceGuard::enter(&namespace)?;
+            run(backend, mode)
+        })
+        .join()
+        .map_err(|panic| anyhow::anyhow!("network worker panicked: {panic:?}"))??;
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -276,7 +290,7 @@ impl Drop for Network {
     }
 }
 
-fn topology(raw: bool, test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {
+pub fn topology(raw: bool, test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {
     let mut network = Network::new(raw)?;
     let result = test(&network);
     let cleanup = network.finish();
@@ -312,16 +326,16 @@ struct Control {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Event {
+pub enum Event {
     Ready,
     ReadCancelled,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Report {
-    accepted: usize,
-    closed: usize,
-    resets: usize,
+pub struct Report {
+    pub accepted: usize,
+    pub closed: usize,
+    pub resets: usize,
 }
 
 fn run(backend: Backend, mode: Mode) -> Result<Report> {
@@ -331,7 +345,7 @@ fn run(backend: Backend, mode: Mode) -> Result<Report> {
     }
 }
 
-struct Server {
+pub struct Server {
     stop: Option<Sender<()>>,
     events: Receiver<Event>,
     thread: Option<JoinHandle<Result<Report>>>,
@@ -340,7 +354,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(network: &Network, backend: Backend, mode: Mode) -> Result<Self> {
+    pub fn start(network: &Network, backend: Backend, mode: Mode) -> Result<Self> {
         let namespace = network.server.clone();
         let (stop, stopped) = mpsc::channel();
         let (events, received) = mpsc::channel();
@@ -370,7 +384,7 @@ impl Server {
         Ok(server)
     }
 
-    fn event(&self, expected: Event) -> Result<()> {
+    pub fn event(&self, expected: Event) -> Result<()> {
         ensure!(
             self.events.recv_timeout(Duration::from_secs(5))? == expected,
             "unexpected server event"
@@ -378,7 +392,7 @@ impl Server {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<Report> {
+    pub fn finish(&mut self) -> Result<Report> {
         if let Some(report) = self.report {
             return Ok(report);
         }
@@ -412,246 +426,4 @@ impl Drop for Server {
             }
         }
     }
-}
-
-pub fn raw(stress: bool) -> Result<()> {
-    topology(true, |_| packets::run("xdp-tx", "xdp-rx", stress))
-}
-
-pub fn http1_keep_alive() -> Result<()> {
-    topology(false, |network| {
-        let mut server = Server::start(network, Backend::Async, Mode::Http)?;
-        http::keep_alive()?;
-        let report = server.finish()?;
-        ensure!(
-            report.accepted == 1 && report.closed == 1 && report.resets == 0,
-            "HTTP keep-alive connection accounting mismatch: {report:?}"
-        );
-        network.capture().wait(|stats| stats.zero_windows > 0)?;
-        Ok(())
-    })
-}
-
-pub fn http1_concurrent() -> Result<()> {
-    topology(false, |network| {
-        let mut server = Server::start(network, Backend::Async, Mode::Http)?;
-        http::concurrent()?;
-        let report = server.finish()?;
-        ensure!(
-            report.accepted == 8 && report.closed == 8 && report.resets == 0,
-            "HTTP concurrent connection accounting mismatch: {report:?}"
-        );
-        network.capture().wait(|stats| stats.tcp_packets > 0)?;
-        Ok(())
-    })
-}
-
-pub enum Scenario {
-    Arp,
-    Exact,
-    Sequential,
-    Concurrent,
-    Paused,
-    Reset,
-    Delay,
-    AckLoss,
-    Flood,
-}
-
-pub fn echo_case(backend: Backend, scenario: Scenario) -> Result<()> {
-    topology(false, |network| {
-        let mut server = Server::start(network, backend, Mode::Serve)?;
-        match scenario {
-            Scenario::Arp => {
-                ensure!(
-                    !command("ip", &["neigh", "show", "dev", "client0"])?.contains("192.0.2.2"),
-                    "prepopulated ARP"
-                );
-                peer::ping()?;
-                ensure!(
-                    command("ip", &["neigh", "show", "dev", "client0"])?
-                        .contains("02:00:00:00:00:02"),
-                    "ARP resolution failed"
-                );
-                network
-                    .capture()
-                    .wait(|stats| stats.arp_requests > 0 && stats.arp_replies > 0)?;
-            }
-            Scenario::Exact => {
-                for (size, chunk) in [(128, 13), (1460, 1460), (MIB, 4096)] {
-                    let data: Vec<_> = (0..size).map(|offset| offset as u8).collect();
-                    peer::transfer(&data, chunk, false)?;
-                }
-            }
-            Scenario::Sequential => {
-                for index in 0..100 {
-                    peer::transfer(
-                        format!("connection-{index}:{}", "x".repeat(128)).as_bytes(),
-                        13,
-                        false,
-                    )?;
-                }
-                let report = server.finish()?;
-                ensure!(
-                    report.accepted == 100 && report.closed == 100,
-                    "connection churn mismatch: {report:?}"
-                );
-            }
-            Scenario::Concurrent => thread::scope(|scope| -> Result<()> {
-                let clients: Vec<_> = (0..8)
-                    .map(|index| {
-                        scope.spawn(move || peer::transfer(&vec![index; 65536], 4096, false))
-                    })
-                    .collect();
-                let mut errors = Vec::new();
-                for client in clients {
-                    if let Err(error) = client
-                        .join()
-                        .map_err(|panic| anyhow::anyhow!("client panicked: {panic:?}"))?
-                    {
-                        errors.push(error);
-                    }
-                }
-                ensure!(errors.is_empty(), "concurrent clients failed: {errors:?}");
-                Ok(())
-            })?,
-            Scenario::Paused => {
-                let before = network.capture().stats()?.zero_windows;
-                peer::transfer(&vec![42; MIB], 4096, true)?;
-                network
-                    .capture()
-                    .wait(|stats| stats.zero_windows > before)?;
-            }
-            Scenario::Reset => {
-                let mut stream = peer::connect()?;
-                stream.write_all(b"before-reset")?;
-                let mut data = [0; 12];
-                stream.read_exact(&mut data)?;
-                ensure!(&data == b"before-reset", "incorrect echo before reset");
-                capture::option(
-                    &stream,
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    &libc::linger {
-                        l_onoff: 1,
-                        l_linger: 0,
-                    },
-                )?;
-                drop(stream);
-                peer::transfer(b"after-reset", 4096, false)?;
-                ensure!(
-                    server.finish()?.resets == 1,
-                    "reset was not observed by the Rust server"
-                );
-            }
-            Scenario::Delay => {
-                let mut impairment = peer::Impairment::new("delay")?;
-                let started = Instant::now();
-                peer::transfer(b"delayed-kernel-egress", 4096, false)?;
-                ensure!(
-                    started.elapsed() >= Duration::from_millis(40) && impairment.stats()?.0 > 0,
-                    "delay did not affect traffic"
-                );
-                impairment.finish()?;
-            }
-            Scenario::AckLoss => peer::ack_loss(network.capture())?,
-            Scenario::Flood => peer::flood()?,
-        }
-        server.finish()?;
-        Ok(())
-    })
-}
-
-pub fn active_open(backend: Backend, defer_echo: bool) -> Result<()> {
-    topology(false, |network| {
-        let listener = TcpListener::bind((CLIENT, 8001))?;
-        let linux = thread::spawn(move || peer::serve_linux(listener, defer_echo));
-        let namespace = network.server.clone();
-        let result = thread::spawn(move || {
-            let _entered = NamespaceGuard::enter(&namespace)?;
-            run(backend, Mode::Connect)
-        })
-        .join()
-        .map_err(|panic| anyhow::anyhow!("active client panicked: {panic:?}"))?;
-        let peer = linux
-            .join()
-            .map_err(|panic| anyhow::anyhow!("Linux peer panicked: {panic:?}"))?;
-        result?;
-        peer?;
-        network.capture().wait(|stats| stats.tcp_packets > 0)?;
-        Ok(())
-    })
-}
-
-pub fn diagnostic(backend: Backend, mode: Mode) -> Result<()> {
-    topology(false, |network| {
-        let mut impairment = if matches!(mode, Mode::Timeout | Mode::Cancel) {
-            Some(peer::Impairment::new("tcp")?)
-        } else {
-            None
-        };
-        let namespace = network.server.clone();
-        thread::spawn(move || {
-            let _entered = NamespaceGuard::enter(&namespace)?;
-            run(backend, mode)
-        })
-        .join()
-        .map_err(|panic| anyhow::anyhow!("diagnostic panicked: {panic:?}"))??;
-        if let Some(impairment) = &mut impairment {
-            ensure!(
-                impairment.stats()?.1 > 0,
-                "TCP blackhole dropped no replies"
-            );
-            impairment.finish()?;
-        }
-        Ok(())
-    })
-}
-
-pub fn cancelled_read() -> Result<()> {
-    topology(false, |network| {
-        let mut server = Server::start(network, Backend::Async, Mode::ReadCancel)?;
-        let mut peer = peer::connect()?;
-        server.event(Event::ReadCancelled)?;
-        peer.write_all(b"after-cancel")?;
-        peer.shutdown(Shutdown::Write)?;
-        let mut data = Vec::new();
-        peer.read_to_end(&mut data)?;
-        ensure!(
-            data == b"after-cancel",
-            "cancelled read consumed or corrupted bytes"
-        );
-        server.finish()?;
-        Ok(())
-    })
-}
-
-pub fn panic_cleanup() -> Result<()> {
-    let original = std::fs::read_link("/proc/thread-self/ns/net")?;
-    let mut names = Vec::new();
-    let mut exercised = false;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let network = Network::new(false).expect("create isolated cleanup probe");
-        names.clone_from(&network.namespaces);
-        let _server = Server::start(&network, Backend::Async, Mode::Serve)
-            .expect("start cleanup probe server");
-        peer::transfer(b"cleanup-after-panic", 4096, false).expect("verify cleanup probe traffic");
-        exercised = true;
-        panic!("deliberate integration cleanup probe");
-    }));
-    ensure!(
-        exercised && result.is_err(),
-        "cleanup probe did not reach its deliberate panic"
-    );
-    ensure!(
-        std::fs::read_link("/proc/thread-self/ns/net")? == original,
-        "test thread namespace was not restored"
-    );
-    for name in names {
-        ensure!(
-            !std::path::Path::new("/var/run/netns").join(&name).exists(),
-            "panic leaked namespace {name}"
-        );
-    }
-    Ok(())
 }

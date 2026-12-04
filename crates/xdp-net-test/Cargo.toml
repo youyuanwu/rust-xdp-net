@@ -26,5 +26,5 @@ xdp-net.workspace = true
 
 [[test]]
 name = "networking"
-path = "tests/networking.rs"
+path = "tests/networking/main.rs"
 required-features = ["integration"]
