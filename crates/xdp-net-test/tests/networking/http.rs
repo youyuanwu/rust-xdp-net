@@ -1,12 +1,12 @@
 use std::{io::BufReader, thread};
 
 use anyhow::{Result, ensure};
-use xdp_net_test::{Backend, MIB, Mode, Server, capture, http::exchange, peer, topology};
+use xdp_net_test::{MIB, Mode, Server, capture, http::exchange, peer, topology};
 
 #[test]
 fn keep_alive_large_body_and_backpressure() -> Result<()> {
     topology(false, |network| {
-        let mut server = Server::start(network, Backend::Async, Mode::Http)?;
+        let mut server = Server::start(network, Mode::Http)?;
         let stream = peer::connect()?;
         capture::option(&stream, libc::SOL_SOCKET, libc::SO_RCVBUF, &4096i32)?;
         let mut stream = BufReader::new(stream);
@@ -27,7 +27,7 @@ fn keep_alive_large_body_and_backpressure() -> Result<()> {
 #[test]
 fn concurrent_requests() -> Result<()> {
     topology(false, |network| {
-        let mut server = Server::start(network, Backend::Async, Mode::Http)?;
+        let mut server = Server::start(network, Mode::Http)?;
         thread::scope(|scope| -> Result<()> {
             let clients: Vec<_> = (0..8)
                 .map(|index| {

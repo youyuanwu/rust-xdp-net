@@ -10,7 +10,6 @@ pub mod multi_queue;
 mod packet;
 pub mod packets;
 pub mod peer;
-mod sync_tcp;
 
 use anyhow::{Context, Result, ensure};
 use capture::Capture;
@@ -297,11 +296,11 @@ impl Network {
         &self.namespaces
     }
 
-    pub fn run(&self, backend: Backend, mode: Mode) -> Result<()> {
+    pub fn run(&self, mode: Mode) -> Result<()> {
         let namespace = self.server.clone();
         thread::spawn(move || {
             let _entered = NamespaceGuard::enter(&namespace)?;
-            run(backend, mode)
+            async_tcp::run(mode, None)
         })
         .join()
         .map_err(|panic| anyhow::anyhow!("network worker panicked: {panic:?}"))??;
@@ -370,12 +369,6 @@ fn with_network(mut network: Network, test: impl FnOnce(&Network) -> Result<()>)
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Backend {
-    Sync,
-    Async,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Serve,
@@ -405,13 +398,6 @@ pub struct Report {
     pub resets: usize,
 }
 
-fn run(backend: Backend, mode: Mode) -> Result<Report> {
-    match backend {
-        Backend::Sync => sync_tcp::run(mode, None),
-        Backend::Async => async_tcp::run(mode, None),
-    }
-}
-
 pub struct Server {
     stop: Option<Sender<()>>,
     events: Receiver<Event>,
@@ -421,7 +407,7 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(network: &Network, backend: Backend, mode: Mode) -> Result<Self> {
+    pub fn start(network: &Network, mode: Mode) -> Result<Self> {
         let namespace = network.server.clone();
         let (stop, stopped) = mpsc::channel();
         let (events, received) = mpsc::channel();
@@ -431,10 +417,7 @@ impl Server {
                 events,
                 stop: stopped,
             });
-            match backend {
-                Backend::Sync => sync_tcp::run(mode, control),
-                Backend::Async => async_tcp::run(mode, control),
-            }
+            async_tcp::run(mode, control)
         });
         let mut server = Self {
             stop: Some(stop),

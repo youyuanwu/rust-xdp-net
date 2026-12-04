@@ -1,7 +1,7 @@
 # Design: AF_XDP-backed async networking
 
-Status: owned packet queues, sustained raw-I/O verification, synchronous
-smoltcp TCP/IP, a cooperative reactor with thread-local futures-io TCP, and
+Status: owned packet queues, sustained raw-I/O verification, smoltcp TCP/IP,
+a cooperative reactor with thread-local futures-io TCP, and
 hyper HTTP/1.1 interoperability through tokio-util compatibility are implemented.
 Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
 queue-owning workers are also implemented. Two-queue passive TCP now verifies a
@@ -27,7 +27,7 @@ performance parity are separate goals. AF_XDP still involves kernel execution;
 copy mode also copies packet data between kernel buffers and UMEM. Neither
 native XDP nor AF_XDP zero-copy implies application-level zero-copy.
 
-Both synchronous and async userspace TCP now communicate with an ordinary
+Async userspace TCP now communicates with an ordinary
 Linux peer over isolated veths. Hyper HTTP/1.1 now works on Tokio LocalSet;
 multi-queue passive TCP now works too. The next steps are active-open steering
 and the remaining neighbor/control gates.
@@ -59,8 +59,8 @@ Focused unit tests cover ownership violations, invalid descriptors, and RX
 lease recovery during unwinding.
 
 The [smoltcp device adapter](../crates/xdp-net/src/device.rs),
-[synchronous TCP helpers](../crates/xdp-net-test/src/sync_tcp.rs), and
-[kernel-peer Rust cases](../crates/xdp-net-test/tests/networking/sync_tcp.rs) additionally demonstrate:
+[async TCP helpers](../crates/xdp-net-test/src/async_tcp.rs), and
+[kernel-peer Rust cases](../crates/xdp-net-test/tests/networking/async_tcp.rs) additionally demonstrate:
 
 - Paired RX/TX token reservation without consuming RX under TX backpressure,
   with unused TX reservations returned on drop or unwinding.
@@ -128,7 +128,8 @@ followed by swapped steering assignments. Program identity and traffic survive
 closing/reopening either queue, and the final close removes the attachment.
 The original cases poll both queues on one thread. Additional cases now create
 and drive each socket/UMEM on its own worker thread, verify exact transfers and
-paused-worker isolation/recovery, and exercise startup/error/panic cleanup.
+paused-worker isolation/recovery. The shared coordinator's startup/error/panic
+cleanup is exercised by TCP-worker cases rather than duplicated for raw workers.
 Typed bounded control and joined final reports preserve queue-local ownership.
 Separate cases now run worker-local reactors/listeners on the same address/port:
 eight concurrent Linux flows transfer exactly 1 MiB each with stable tuple
@@ -164,8 +165,8 @@ with normal diagnostics if tools, privileges, or kernel support are missing.
 Unsupported environments are not reported as passing tests.
 
 Per-test [RAII helpers](../crates/xdp-net-test/src/lib.rs) own
-namespaces, capture, impairment, and server threads. Test-local raw,
-synchronous TCP, and async TCP modules call `xdp-net` directly inside their
+namespaces, capture, impairment, and server threads. Test-local raw and
+async TCP modules call `xdp-net` directly inside their
 namespaces, using typed control
 channels and reports rather than parsing subprocess stdout. The independent
 peer uses ordinary Rust standard-library TCP sockets backed by Linux.
@@ -218,11 +219,12 @@ be established before calling this TCP scaling.
 - Keep three workspace crates: `xdp-net` for the production library,
   `xdp-net-test` for reusable test infrastructure under `src/` and scenario
   steps/assertions in integration modules under `tests/networking/`, and `xtask` for nextest
-  archive building and supervision. Explicit synchronous and async TCP tests
-  call shared scenario functions parameterized by backend; there are no
-  test-generation macros or scenario dispatchers. A small `main.rs` includes
-  raw, harness, HTTP, synchronous TCP, async TCP, and shared TCP-scenario modules
-  in one feature-gated `networking` test target.
+  archive building and supervision. TCP tests exercise only the async socket API,
+  without a backend selector or a separate synchronous stack-driving helper.
+  There are no test-generation macros or scenario dispatchers. A small `main.rs` includes
+  raw, harness, HTTP, async TCP, and multi-queue modules
+  in one feature-gated `networking` test target. TCP scenario bodies live directly
+  in their test module; helper functions are reserved for reused setup.
   Test helpers have no standalone CLI wrappers or stdin/stdout control path.
 - Keep reusable packet I/O in `xdp-net` and add the smoltcp adapter there.
 - Use xsk-rs rather than adding a new bindgen/sys crate. It already provides
@@ -349,8 +351,7 @@ Advance timers and egress even when ingress is empty. Limit ingress work so a
 packet flood cannot indefinitely delay ACKs, retransmissions, shutdown, or
 application tasks.
 
-The synchronous TCP helper sleeps between polls; that behavior is not used
-on the Tokio executor thread. The reactor initially accepts the CPU cost of
+The reactor initially accepts the CPU cost of
 cooperative continuous polling. A later idle-wait implementation may use AF_XDP
 readiness, but must also wake for application-originated TX, shutdown,
 completions, and the next smoltcp timer deadline. RX readiness alone is not
@@ -585,8 +586,10 @@ DPDK-equivalent performance from functional parity.
 1. Completed: sustained bidirectional tests and owned frame-pool handling in
    `xdp-net`.
 2. Completed: a single-queue smoltcp `XdpDevice` in `xdp-net`.
-3. Completed: ARP and synchronous TCP interoperability against the
-   namespace-isolated Linux peer, including flow control and measured impairment.
+3. Completed: ARP and TCP interoperability against the namespace-isolated Linux
+   peer, including flow control and measured impairment. These scenarios now run
+   only through the async socket API; the initial synchronous test backend was
+   removed once its cases were covered by async tests.
 4. Completed: the cooperative reactor and async socket layer, verified on Tokio
    LocalSet with the existing interoperability and packet ownership gates.
 5. Completed: tokio-util compatibility and hyper HTTP/1.1 on LocalSet,

@@ -314,6 +314,7 @@ fn tcp_unexpected_arp_queue() -> Result<()> {
 
 #[test]
 fn tcp_worker_startup_rollback() -> Result<()> {
+    // Kernel XSK pool release is deferred; use fresh interfaces for each injection.
     for queue in 0..2 {
         multi_queue_tcp_topology(|network| {
             let error = Workers::start_tcp_failing(network, queue)
@@ -368,15 +369,24 @@ fn tcp_worker_failure_cleanup() -> Result<()> {
 #[test]
 fn tcp_worker_panic_cleanup() -> Result<()> {
     multi_queue_tcp_topology(|network| {
-        let mut ready = false;
+        let _steering = TcpSteering::new(&[(43000, 0), (43001, 1)])?;
+        let mut exercised = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _workers = Workers::start_tcp(network).expect("start TCP cleanup workers");
-            ready = true;
+            let workers = Workers::start_tcp(network).expect("start TCP cleanup workers");
+            for queue in 0..2 {
+                let stream =
+                    peer::connect_from(43000 + queue as u16).expect("connect TCP cleanup peer");
+                peer::transfer_stream(stream, b"cleanup-after-panic", 4096, false)
+                    .expect("verify TCP cleanup traffic");
+                wait_tcp(&workers, queue, |tcp| tcp.closed == 1)
+                    .expect("account for TCP cleanup traffic");
+            }
+            exercised = true;
             panic!("deliberate TCP cleanup probe");
         }));
         ensure!(
-            ready && result.is_err(),
-            "TCP cleanup probe failed before readiness"
+            exercised && result.is_err(),
+            "TCP cleanup probe failed before completing traffic"
         );
         ensure!(
             support::tcp_program_id(network)?.is_none(),
@@ -572,76 +582,6 @@ fn paused_worker_isolation() -> Result<()> {
         ensure!(
             support::program_id()?.is_none(),
             "workers left XDP attached"
-        );
-        Ok(())
-    })
-}
-
-#[test]
-fn worker_startup_rollback() -> Result<()> {
-    // Kernel XSK pool release is deferred; immediate same-interface rebind is not a barrier.
-    for queue in 0..2 {
-        multi_queue_topology(|network| {
-            let error = Workers::start_failing(network, queue)
-                .err()
-                .context("startup failure was not injected")?;
-            ensure!(
-                format!("{error:#}").contains(&format!("injected queue {queue} startup failure")),
-                "startup failed for the wrong reason: {error:#}"
-            );
-            ensure!(
-                support::program_id()?.is_none(),
-                "failed startup left XDP attached"
-            );
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-#[test]
-fn worker_failure_cleanup() -> Result<()> {
-    multi_queue_topology(|network| {
-        let mut workers = Workers::start(network)?;
-        ensure!(workers.fail(1).is_err(), "worker failure was not surfaced");
-        let error = workers
-            .shutdown()
-            .err()
-            .context("failed worker reported successful shutdown")?;
-        ensure!(
-            format!("{error:#}").contains("injected queue 1 worker failure"),
-            "worker cause was lost: {error:#}"
-        );
-        ensure!(
-            workers.shutdown().is_err(),
-            "observed worker failure was forgotten"
-        );
-        ensure!(
-            support::program_id()?.is_none(),
-            "failed workers left XDP attached"
-        );
-        Ok(())
-    })
-}
-
-#[test]
-fn worker_panic_cleanup() -> Result<()> {
-    multi_queue_topology(|network| {
-        let peer = support::sender()?;
-        let mut exercised = false;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut workers = Workers::start(network).expect("start cleanup workers");
-            transfer(&peer, &mut workers, 0, 0, 32).expect("exercise cleanup worker traffic");
-            exercised = true;
-            panic!("deliberate worker cleanup probe");
-        }));
-        ensure!(
-            exercised && result.is_err(),
-            "cleanup probe did not reach its deliberate panic"
-        );
-        ensure!(
-            support::program_id()?.is_none(),
-            "panic left worker XDP attached"
         );
         Ok(())
     })

@@ -31,17 +31,17 @@ verify:
 - 10,000 exact frames per worker. With eight frames queued on a paused worker,
   the other worker completes 10,000 transfers while the paused worker's
   polling/receive counters stay fixed, followed by complete queue recovery.
-- Failure after either worker binds, unexpected worker failure, and deliberate
-  application panic leave no worker-owned attachment. Observed worker errors
-  remain failures on subsequent shutdown; cleanup cannot report a false pass.
 - Separate worker-local smoltcp interfaces/reactors/listeners share one IP/port.
   Eight simultaneous Linux connections, four per worker, each echo exactly
   1 MiB through 4 KiB socket buffers with stable source-tuple steering.
 - Worker-one cold-cache resolution succeeds when ARP replies enter only queue
   zero; fan-out/consumption counts account for the bounded copies without loops.
-- Paused-worker TCP isolation, successful queued-payload recovery, and TCP
-  startup/error/panic cleanup. Both reactors stop before either ARP endpoint
-  is released.
+- Paused-worker TCP isolation, successful queued-payload recovery, and shared
+  coordinator startup/error/panic cleanup through TCP workers. Startup failure
+  after either worker binds and failure of either worker leave no attachment;
+  panic cleanup follows verified traffic on both queues. Observed worker errors
+  remain failures on subsequent shutdown. Both reactors stop before either ARP
+  endpoint is released during normal shutdown.
 - Unprivileged tests exercise normal-stack Ethernet validation, neighbor
   learning/expiry/re-learning with controlled time, and explicit full/disconnected
   ARP inbox errors.
@@ -374,7 +374,8 @@ Commands/replies and joins have three-second deadlines; raw transfers have
 ten-second deadlines. An unexpected worker error signals the group to stop.
 Shutdown broadcasts stop before joining and preserves all worker errors,
 including ones already observed by the controller. RAII repeats cleanup on
-error/panic paths. A thread that cannot be joined by its deadline aborts the
+error/panic paths, with fault injection exercised by the TCP-worker cases below.
+A thread that cannot be joined by its deadline aborts the
 test process so the existing supervisor can sweep the namespace; it is never
 silently detached.
 
@@ -590,7 +591,7 @@ The infrastructure must support the following cases:
 | Isolation and progress | Pressure on one queue does not stop another worker's traffic or timers; all queues retain bounded resources |
 | Lifecycle | Invalid/duplicate queue failure, injected partial-startup failure, worker failure, and bounded cleanup without detaching another live queue's program |
 | Control saturation | Bounded ARP inbox and round budget; overflow/disconnect produces an explicit failure, not a hang or silent success |
-| Regression | Existing single-queue raw, synchronous/async TCP, HTTP/1.1, and panic-cleanup cases continue to pass |
+| Regression | Existing single-queue raw, async TCP, HTTP/1.1, and panic-cleanup cases continue to pass |
 
 Final success requires per-worker socket reclamation, complete TX-buffer
 reclamation, RX ownership conservation, and no invalid descriptors or leaked
