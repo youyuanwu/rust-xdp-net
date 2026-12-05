@@ -102,7 +102,8 @@ Successful worker teardown checks zero live sockets, RX/TX ownership
 conservation, complete TX reclamation, and no kernel invalid descriptors.
 
 The runner installs no signal handlers, parses no arguments, and configures no
-RSS/TC rules or gateway. It inherits the calling thread's network namespace;
+RSS/TC rules. It configures no gateway unless explicitly requested.
+It inherits the calling thread's network namespace;
 MAC lookup uses the kernel namespace, not a possibly unrelated sysfs mount.
 A five-second startup acknowledgment deadline bounds readiness waits.
 After shutdown, a five-second join deadline aborts rather than detaching a
@@ -110,6 +111,30 @@ stuck worker, including one blocked by application code. Normal device release
 waits for all reactors to stop. Single-queue clients work; multi-queue active
 connects require an opt-in RSS placement policy and otherwise return `Unsupported`.
 The core device/reactor/TCP APIs remain usable without Tokio.
+
+### Gateway routing
+
+Configure an optional on-link IPv4 default gateway for off-subnet peers:
+
+```rust
+let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse()?)
+    .gateway("192.0.2.1".parse()?);
+```
+
+The gateway must be a unicast, non-loopback address in the configured subnet,
+distinct from the service address and not a subnet network/broadcast address.
+Both addresses of a `/31` link are usable. Invalid gateways fail before device
+opening. Without a gateway, the existing directly connected behavior is unchanged.
+
+Every worker gets the same smoltcp default route and retains its own neighbor
+cache. Off-subnet packets keep the remote IP destination but use the gateway's
+Ethernet address, learned through normal ARP and queue-zero sharing. RSS still
+hashes the remote TCP/IP tuple, not the gateway IP. Multi-queue clients still
+require a verified RSS policy; configuring a route does not establish placement.
+Only userspace routing changes: no Linux routes, forwarding settings, or NIC
+configuration are modified. The peer network needs a return route to the service
+subnet. Low-level callers can configure `Interface::routes_mut()` before creating
+their reactor.
 
 ### RSS-aware clients
 
@@ -147,7 +172,7 @@ For veth, disable TX checksum, TSO, GSO, and GRO offloads on both endpoints.
 ## Configurable TCP echo server
 
 [tcp_echo_server.rs](crates/xdp-net/examples/tcp_echo_server.rs) uses Clap for its interface,
-queue IDs, XDP mode, IPv4 CIDR, and TCP port. It serves concurrent connections
+queue IDs, XDP mode, IPv4 CIDR, optional gateway, and TCP port. It serves concurrent connections
 until Ctrl+C or SIGTERM, with one owning thread, current-thread Tokio runtime,
 reactor, and listener per queue. Each uses the same service MAC/IP/port;
 streams stay thread-local.
@@ -162,12 +187,15 @@ sudo -A target/debug/examples/tcp_echo_server server0
 # Alternatively, use two queues with native XDP and an explicit address/port.
 sudo -A target/debug/examples/tcp_echo_server server0 \
   --queues 0,1 --mode native --address 192.0.2.2/24 --port 8000
+
+# Optional default gateway for peers outside the configured subnet.
+sudo -A target/debug/examples/tcp_echo_server server0 --gateway 192.0.2.1
 ```
 
 Use a **dedicated** interface in place of `server0`, never the host's uplink.
 The example reads its MAC and assigns the service address only in smoltcp; do
-not assign it to Linux. Peers must be directly connected; the example does not
-configure a gateway. With the default address/port, a peer using `192.0.2.1/24`
+not assign it to Linux. Peers must be directly connected unless an on-link
+`--gateway` is supplied. With the default address/port, a peer using `192.0.2.1/24`
 can connect:
 
 ```sh
@@ -283,7 +311,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 34 cases are defined in
+All 37 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -298,11 +326,17 @@ Rust thread inside its namespace, not as an external diagnostic process.
 The test thread enters the client namespace and restores its original
 namespace on cleanup.
 
-### General application runner: 8 cases
+### General application runner: 11 cases
 
 - Server callbacks with a completed queue-zero application while its reactor
   still serves ARP needed by queue one's exact 1 MiB echo.
 - A single-queue client callback actively connects to Linux and echoes 1 MiB.
+- An optional default gateway preserves direct on-link delivery even when the
+  configured gateway is absent.
+- Off-subnet Linux peers behind an isolated forwarding router exchange exactly
+  1 MiB per worker, in single-queue and two-worker RSS configurations. Capture
+  proves gateway ARP and Ethernet delivery while retaining the remote IP;
+  independent reply rules/counters prove both workers receive routed traffic.
 - Eight simultaneous RSS-selected clients, four per worker, each exchange an
   exact 1 MiB with Linux through independently calculated, preinstalled TC reply
   rules. Source ports are distinct and actual rule counters prove both queues.

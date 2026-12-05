@@ -1,6 +1,6 @@
 //! Queue-local echo servers on a dedicated interface, never the host's uplink.
 
-use std::{io, thread};
+use std::{io, net::Ipv4Addr, thread};
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -33,9 +33,12 @@ struct Args {
     /// XDP attachment mode; no automatic fallback (both use AF_XDP copy mode)
     #[arg(long, value_enum, default_value = "generic")]
     mode: Mode,
-    /// Userspace IPv4 address and prefix (directly connected peers only)
+    /// Userspace IPv4 address and prefix
     #[arg(long, default_value = "192.0.2.2/24", value_parser = parse_address)]
     address: Ipv4Cidr,
+    /// Optional on-link IPv4 gateway for off-subnet peers
+    #[arg(long)]
+    gateway: Option<Ipv4Addr>,
     /// TCP listening port
     #[arg(long, default_value_t = 8000, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
@@ -62,9 +65,12 @@ fn main() -> Result<()> {
         Mode::Generic => XdpMode::Generic,
         Mode::Native => XdpMode::Native,
     };
-    let app = XdpApp::new(args.interface, args.address)
+    let mut app = XdpApp::new(args.interface, args.address)
         .queues(args.queues)
         .mode(mode);
+    if let Some(gateway) = args.gateway {
+        app = app.gateway(gateway);
+    }
     let shutdown = app.shutdown_handle();
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     let signal_handle = signals.handle();

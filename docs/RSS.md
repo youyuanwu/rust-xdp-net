@@ -75,7 +75,10 @@ does not expose native RSS.
 
 Use a dedicated interface, never the host uplink. The userspace address must
 remain unassigned to the kernel. This policy installs no NIC settings, steering
-rules, routes, or gateway. ARP must still enter queue zero.
+rules, routes, or gateway. Configure an optional userspace default gateway
+separately with `XdpApp::gateway`; see [gateway routing](../README.md#gateway-routing).
+For routed traffic, hash the remote TCP/IP endpoints, not the gateway address.
+ARP for the gateway must still enter queue zero.
 Existing single-queue `connect` behavior remains unchanged without RSS opt-in.
 
 ## Port ownership and lifecycle
@@ -188,6 +191,9 @@ The [application cases](../crates/xdp-net-test/tests/networking/app.rs) verify:
 - Pending connects cancelled on each worker before SYN submission, followed by
   successful connections and final socket/frame/TX reclamation.
 - A read-only RSS query rejects unreported veth settings without attaching XDP.
+- An isolated forwarding router verifies off-subnet active opens on both workers:
+  exact 1 MiB exchanges, gateway ARP and Ethernet destination, original remote IP
+  endpoints, independently derived reply rules, and complete runner cleanup.
 
 Unit tests cover
 [published Toeplitz hash vectors](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/verifying-the-rss-hash-calculation),
