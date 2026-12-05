@@ -194,6 +194,11 @@ The [application cases](../crates/xdp-net-test/tests/networking/app.rs) verify:
 - An isolated forwarding router verifies off-subnet active opens on both workers:
   exact 1 MiB exchanges, gateway ARP and Ethernet destination, original remote IP
   endpoints, independently derived reply rules, and complete runner cleanup.
+- On-link and gateway neighbors expire and re-resolve independently on each
+  worker while the same TCP connections stay open. Initial/cached transfers
+  precede a 61-second stack-time advance; a fresh wire ARP request and another
+  exact 1 MiB exchange are required. Fan-out is drained before the next worker
+  advances so the first reply cannot mask the second expiry.
 
 Unit tests cover
 [published Toeplitz hash vectors](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/verifying-the-rss-hash-calculation),
@@ -217,7 +222,7 @@ retained query. Only the isolated dummy interface was modified.
 
 Still required: physical-NIC RSS acceptance with an approved dedicated interface
 and independent peer, active-open failure under traffic, and the remaining
-end-to-end neighbor/control gates in [MultiQueue.md](MultiQueue.md).
+fatal control-disconnection-under-traffic gates in [MultiQueue.md](MultiQueue.md).
 Virtual steering does not establish RSS behavior or performance scaling.
 
 ## F-Stack prior art

@@ -19,6 +19,8 @@ pub struct XdpDevice {
     error: Option<anyhow::Error>,
     fanout: Option<ArpFanout>,
     copied_this_round: usize,
+    #[cfg(feature = "test-util")]
+    arp_copies_paused: bool,
 }
 
 impl XdpDevice {
@@ -35,6 +37,8 @@ impl XdpDevice {
             error: None,
             fanout: None,
             copied_this_round: 0,
+            #[cfg(feature = "test-util")]
+            arp_copies_paused: false,
         })
     }
 
@@ -68,6 +72,11 @@ impl XdpDevice {
         self.socket.interface_identity()
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) fn set_arp_copies_paused(&mut self, paused: bool) {
+        self.arp_copies_paused = paused;
+    }
+
     /// Drive queues and surface any error encountered by smoltcp's infallible traits.
     pub fn progress(&mut self) -> Result<()> {
         self.copied_this_round = 0;
@@ -88,7 +97,12 @@ impl Device for XdpDevice {
     type TxToken<'a> = TransmitFrame<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.copied_this_round < RING_SIZE / 2
+        #[cfg(feature = "test-util")]
+        let copies_paused = self.arp_copies_paused;
+        #[cfg(not(feature = "test-util"))]
+        let copies_paused = false;
+        if !copies_paused
+            && self.copied_this_round < RING_SIZE / 2
             && let Some(fanout) = &mut self.fanout
         {
             // Reserve TX first, preserving the same paired-token backpressure as RX.
