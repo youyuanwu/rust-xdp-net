@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use smoltcp::{
     iface::{Config, Interface},
     time::Instant as StackInstant,
-    wire::{EthernetAddress, Ipv4Cidr},
+    wire::{EthernetAddress, Ipv4Address, Ipv4Cidr},
 };
 use tokio::{sync::watch, task::LocalSet};
 
@@ -91,6 +91,7 @@ pub struct WorkerContext {
 pub struct XdpApp {
     interface: String,
     address: Ipv4Cidr,
+    gateway: Option<Ipv4Address>,
     queues: Vec<u32>,
     mode: XdpMode,
     shutdown: ShutdownHandle,
@@ -102,6 +103,7 @@ impl XdpApp {
         Self {
             interface: interface.into(),
             address,
+            gateway: None,
             queues: vec![0],
             mode: XdpMode::Generic,
             shutdown: ShutdownHandle::default(),
@@ -116,6 +118,15 @@ impl XdpApp {
 
     pub fn mode(mut self, mode: XdpMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Set an on-link IPv4 default gateway on every worker's userspace stack.
+    ///
+    /// The gateway must be a usable address in the configured subnet, distinct
+    /// from the service address. No Linux routes or NIC settings are changed.
+    pub fn gateway(mut self, gateway: Ipv4Address) -> Self {
+        self.gateway = Some(gateway);
         self
     }
 
@@ -159,6 +170,29 @@ impl XdpApp {
                 && !address.is_loopback(),
             "expected a unicast, non-loopback service address"
         );
+        if let Some(gateway) = self.gateway {
+            ensure!(
+                !gateway.is_unspecified()
+                    && !gateway.is_multicast()
+                    && !gateway.is_broadcast()
+                    && !gateway.is_loopback(),
+                "expected a unicast, non-loopback gateway"
+            );
+            ensure!(
+                gateway != address,
+                "gateway must differ from service address"
+            );
+            ensure!(
+                self.address.contains_addr(&gateway),
+                "gateway must be on-link in the configured subnet"
+            );
+            ensure!(
+                self.address.broadcast() != Some(gateway)
+                    && (self.address.prefix_len() >= 31
+                        || self.address.network().address() != gateway),
+                "gateway must not be the subnet network or broadcast address"
+            );
+        }
         Ok(())
     }
 
@@ -176,7 +210,8 @@ impl XdpApp {
     /// Explicit shutdown cancels unfinished callbacks and aborts sockets. Local
     /// tasks are dropped and workers joined in either case.
     ///
-    /// Use a dedicated interface, never the host uplink. No gateway is configured.
+    /// Use a dedicated interface, never the host uplink. No gateway is configured
+    /// unless explicitly supplied with [`Self::gateway`].
     /// Multi-queue active connects require opt-in verified RSS placement. A worker that cannot start
     /// has a five-second readiness deadline. After shutdown is requested, a
     /// five-second join deadline aborts the process rather than detaching a live
@@ -368,6 +403,12 @@ where
                     .push(app.address.into())
                     .expect("one address fits");
             });
+            if let Some(gateway) = app.gateway {
+                interface
+                    .routes_mut()
+                    .add_default_ipv4_route(gateway)
+                    .context("configure IPv4 default gateway")?;
+            }
             let mut reactor = Reactor::new_with_ports(device, interface, group.ports.clone());
             if let Some(rss) = &app.rss {
                 reactor = reactor.with_rss(rss.clone())?;
@@ -468,5 +509,48 @@ mod tests {
                 .run(|_| async { Ok(()) });
             assert!(format!("{:#}", result.unwrap_err()).contains(expected));
         }
+    }
+
+    #[test]
+    fn invalid_gateway_fails_before_interface_lookup() {
+        for (gateway, expected) in [
+            ("0.0.0.0", "unicast"),
+            ("224.0.0.1", "unicast"),
+            ("255.255.255.255", "unicast"),
+            ("127.0.0.1", "unicast"),
+            ("192.0.2.2", "differ from service address"),
+            ("198.51.100.1", "on-link"),
+            ("192.0.2.0", "network or broadcast"),
+            ("192.0.2.255", "network or broadcast"),
+        ] {
+            let result = XdpApp::new("nonexistent", "192.0.2.2/24".parse().unwrap())
+                .gateway(gateway.parse().unwrap())
+                .run(|_| async { Ok(()) });
+            assert!(
+                format!("{:#}", result.unwrap_err()).contains(expected),
+                "unexpected validation error for {gateway}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_validation_respects_the_configured_prefix() {
+        for (address, gateway) in [
+            ("192.0.2.2/24", "192.0.2.1"),
+            ("192.0.2.2/30", "192.0.2.1"),
+            ("192.0.2.0/31", "192.0.2.1"),
+            ("192.0.2.1/31", "192.0.2.0"),
+        ] {
+            XdpApp::new("nonexistent", address.parse().unwrap())
+                .gateway(gateway.parse().unwrap())
+                .validate()
+                .unwrap();
+        }
+        assert!(
+            XdpApp::new("nonexistent", "192.0.2.2/32".parse().unwrap())
+                .gateway("192.0.2.1".parse().unwrap())
+                .validate()
+                .is_err()
+        );
     }
 }

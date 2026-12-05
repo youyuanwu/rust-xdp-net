@@ -147,6 +147,13 @@ errors, and normal neighbor learning/expiry/re-learning with controlled time.
 Active opens and full neighbor/control gates remain; these tests do not establish
 physical-NIC RSS. See [MultiQueue.md](MultiQueue.md) for scope.
 
+Optional `XdpApp::gateway` installs an IPv4 default route in every worker's
+smoltcp interface, without changing Linux routing or NIC configuration.
+Isolated routed-peer cases verify off-subnet single-queue and RSS-aware
+two-worker active opens, gateway ARP/Ethernet delivery, exact 1 MiB transfers,
+and cleanup. A configured default route does not replace directly connected
+delivery or the RSS deployment contract. See [gateway routing](../README.md#gateway-routing).
+
 ARP sharing now requires queue-zero ingress and uses one preallocated lock-free
 SPSC ring per nonzero worker, rather than a channel mesh. Unexpected-queue ARP
 fails the group; ordinary copied replies still use smoltcp validation/expiry.

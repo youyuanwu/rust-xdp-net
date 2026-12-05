@@ -21,12 +21,55 @@ use xdp_net::{
     tcp::{RssConfig, TcpListener, TcpOptions, TcpStream},
 };
 use xdp_net_test::{
-    CLIENT, MIB, SERVER,
+    CLIENT, MIB, ROUTED_PEER, SERVER,
     multi_queue::{self, TcpSteering},
-    multi_queue_tcp_topology, peer, topology,
+    multi_queue_tcp_topology, peer, routed_tcp_topology, topology,
 };
 
 const ADDRESS: Ipv4Cidr = Ipv4Cidr::new(SERVER, 24);
+const RSS_KEY: [u8; 16] = [
+    0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0, 0, 0x02,
+];
+const RSS_TABLE: [u32; 4] = [1, 0, 0, 1];
+
+fn reference_reply_queue(remote: Ipv4Addr, port: u16) -> u32 {
+    let mut tuple = Vec::from(remote.octets());
+    tuple.extend(SERVER.octets());
+    tuple.extend(8001u16.to_be_bytes());
+    tuple.extend(port.to_be_bytes());
+    let bit = |bytes: &[u8], index: usize| (bytes[index / 8] >> (7 - index % 8)) & 1;
+    let mut hash = 0u32;
+    for index in 0..96 {
+        if bit(&tuple, index) != 0 {
+            let mut window = 0;
+            for offset in 0..32 {
+                window = (window << 1) | u32::from(bit(&RSS_KEY, index + offset));
+            }
+            hash ^= window;
+        }
+    }
+    RSS_TABLE[hash as usize & 3]
+}
+
+async fn client_echo(stream: TcpStream) -> Result<()> {
+    let payload: Vec<_> = (0..MIB)
+        .map(|offset| (offset as u8).wrapping_mul(31) ^ 0xa5)
+        .collect();
+    let (mut reader, mut writer) = stream.split();
+    let send = async {
+        writer.write_all(&payload).await?;
+        writer.close().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let receive = async {
+        let mut echoed = Vec::new();
+        reader.read_to_end(&mut echoed).await?;
+        ensure!(echoed == payload, "runner client echo mismatch");
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::try_join!(send, receive)?;
+    Ok(())
+}
 
 #[test]
 fn completed_queue_zero_application_keeps_arp_alive() -> Result<()> {
@@ -99,9 +142,21 @@ fn completed_queue_zero_application_keeps_arp_alive() -> Result<()> {
 
 #[test]
 fn single_queue_client() -> Result<()> {
+    on_link_client(None)
+}
+
+#[test]
+fn gateway_keeps_on_link_client_direct() -> Result<()> {
+    on_link_client(Some(Ipv4Addr::new(192, 0, 2, 3)))
+}
+
+fn on_link_client(gateway: Option<Ipv4Addr>) -> Result<()> {
     topology(false, |network| {
         let listener = LinuxListener::bind((CLIENT, 8001))?;
-        let app = XdpApp::new("server0", ADDRESS);
+        let mut app = XdpApp::new("server0", ADDRESS);
+        if let Some(gateway) = gateway {
+            app = app.gateway(gateway);
+        }
         network.with_app(
             app,
             |worker| async move {
@@ -111,29 +166,161 @@ fn single_queue_client() -> Result<()> {
                     TcpOptions::default(),
                 )
                 .await?;
-                let payload: Vec<_> = (0..MIB)
-                    .map(|offset| (offset as u8).wrapping_mul(31) ^ 0xa5)
-                    .collect();
-                let (mut reader, mut writer) = stream.split();
-                let send = async {
-                    writer.write_all(&payload).await?;
-                    writer.close().await?;
-                    Result::<()>::Ok(())
-                };
-                let receive = async {
-                    let mut echoed = Vec::new();
-                    reader.read_to_end(&mut echoed).await?;
-                    ensure!(echoed == payload, "runner client echo mismatch");
-                    Result::<()>::Ok(())
-                };
-                tokio::try_join!(send, receive)?;
-                Ok(())
+                client_echo(stream).await
             },
             |_| peer::serve_linux(listener, false),
         )?;
         network
             .capture()
             .wait(|stats| stats.arp_requests > 0 && stats.tcp_packets > 0)?;
+        if let Some(gateway) = gateway {
+            ensure!(
+                !network.capture().stats()?.arp_targets.contains(&gateway),
+                "on-link traffic incorrectly resolved the default gateway"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn gateway_single_queue_client_reaches_off_subnet_peer() -> Result<()> {
+    routed_clients(1)
+}
+
+#[test]
+fn gateway_rss_clients_on_both_workers_reach_off_subnet_peer() -> Result<()> {
+    routed_clients(2)
+}
+
+fn routed_clients(queues: u32) -> Result<()> {
+    routed_tcp_topology(queues, |network| {
+        ensure!(
+            !ADDRESS.contains_addr(&ROUTED_PEER),
+            "peer must be off-subnet"
+        );
+        let flows: Vec<_> = (49152..49184)
+            .map(|port| (port, reference_reply_queue(ROUTED_PEER, port) as usize))
+            .collect();
+        let mut app = XdpApp::new("server0", ADDRESS).gateway(CLIENT);
+        let steering =
+            if queues == 2 {
+                app = app.queues([1, 0]).mode(XdpMode::Native).rss(
+                    RssConfig::from_verified_parameters(RSS_KEY.to_vec(), RSS_TABLE.to_vec())?,
+                );
+                Some(TcpSteering::for_active_opens_from(
+                    ROUTED_PEER,
+                    8001,
+                    &flows,
+                )?)
+            } else {
+                None
+            };
+        network.run_in_peer(|| {
+            let listener = LinuxListener::bind((ROUTED_PEER, 8001))?;
+            listener.set_nonblocking(true)?;
+            network.with_app(
+                app,
+                |worker| async move {
+                    let mut stream = TcpStream::connect(
+                        &worker.reactor,
+                        SocketAddrV4::new(ROUTED_PEER, 8001),
+                        TcpOptions::default(),
+                    )
+                    .await?;
+                    stream.write_all(&worker.queue_id.to_be_bytes()).await?;
+                    client_echo(stream).await?;
+                    if worker.queue_id == 1 {
+                        ensure!(
+                            worker.reactor.statistics().arp.received > 0,
+                            "queue one did not learn the gateway through ARP sharing"
+                        );
+                    }
+                    Ok(())
+                },
+                |_| {
+                    let deadline = Instant::now() + Duration::from_secs(8);
+                    let mut clients = Vec::new();
+                    let mut owners = BTreeSet::new();
+                    while clients.len() < queues as usize {
+                        match listener.accept() {
+                            Ok((mut stream, address)) => {
+                                ensure!(
+                                    address.ip() == SERVER
+                                        && stream.local_addr()?.ip() == ROUTED_PEER,
+                                    "routed connection has incorrect endpoints"
+                                );
+                                stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+                                let mut header = [0; 4];
+                                stream.read_exact(&mut header)?;
+                                let owner = u32::from_be_bytes(header);
+                                ensure!(
+                                    owner < queues && owners.insert(owner),
+                                    "unexpected or duplicate routed worker {owner}"
+                                );
+                                if queues == 2 {
+                                    ensure!(
+                                        owner == reference_reply_queue(ROUTED_PEER, address.port()),
+                                        "routed RSS reply tuple does not belong to worker {owner}"
+                                    );
+                                }
+                                clients.push(stream);
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                ensure!(Instant::now() < deadline, "routed client accept deadline");
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    thread::scope(|scope| {
+                        let tasks: Vec<_> = clients
+                            .into_iter()
+                            .map(|stream| scope.spawn(|| peer::echo_linux_stream(stream, false)))
+                            .collect();
+                        for task in tasks {
+                            task.join().map_err(|panic| {
+                                anyhow::anyhow!("routed Linux peer panicked: {panic:?}")
+                            })??;
+                        }
+                        Ok(())
+                    })
+                },
+            )
+        })?;
+        network.capture().wait(|stats| {
+            stats.arp_targets.contains(&CLIENT)
+                && stats
+                    .tcp_destinations
+                    .contains(&(ROUTED_PEER, [2, 0, 0, 0, 0, 1]))
+        })?;
+        ensure!(
+            !network
+                .capture()
+                .stats()?
+                .arp_targets
+                .contains(&ROUTED_PEER),
+            "userspace attempted ARP for the off-subnet TCP endpoint"
+        );
+        if let Some(steering) = steering {
+            let packets = steering.packets()?;
+            for owner in [0, 1] {
+                ensure!(
+                    flows
+                        .iter()
+                        .zip(&packets)
+                        .filter(|((_, queue), _)| *queue == owner)
+                        .map(|(_, count)| *count)
+                        .sum::<u64>()
+                        > 0,
+                    "queue {owner} routed reply steering saw no packets"
+                );
+            }
+        }
+        ensure!(
+            multi_queue::tcp_program_id(network)?.is_none(),
+            "routed client app left XDP attached"
+        );
         Ok(())
     })
 }
@@ -141,30 +328,8 @@ fn single_queue_client() -> Result<()> {
 #[test]
 fn rss_selected_clients_on_both_workers_follow_verified_reply_rules() -> Result<()> {
     multi_queue_tcp_topology(|network| {
-        let key = [
-            0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0, 0,
-            0x02,
-        ];
-        let table = [1, 0, 0, 1];
         // Independently derive TC placements with a bit-by-bit reference hash.
-        let queue = |port: u16| {
-            let mut tuple = Vec::from(CLIENT.octets());
-            tuple.extend(SERVER.octets());
-            tuple.extend(8001u16.to_be_bytes());
-            tuple.extend(port.to_be_bytes());
-            let bit = |bytes: &[u8], index: usize| (bytes[index / 8] >> (7 - index % 8)) & 1;
-            let mut hash = 0u32;
-            for index in 0..96 {
-                if bit(&tuple, index) != 0 {
-                    let mut window = 0;
-                    for offset in 0..32 {
-                        window = (window << 1) | u32::from(bit(&key, index + offset));
-                    }
-                    hash ^= window;
-                }
-            }
-            table[hash as usize & 3]
-        };
+        let queue = |port| reference_reply_queue(CLIENT, port);
         let flows: Vec<_> = (49152..49184)
             .map(|port| (port, queue(port) as usize))
             .collect();
@@ -181,8 +346,8 @@ fn rss_selected_clients_on_both_workers_follow_verified_reply_rules() -> Result<
             .queues([1, 0])
             .mode(XdpMode::Native)
             .rss(RssConfig::from_verified_parameters(
-                key.to_vec(),
-                table.to_vec(),
+                RSS_KEY.to_vec(),
+                RSS_TABLE.to_vec(),
             )?);
         network.with_app(
             app,
@@ -211,23 +376,7 @@ fn rss_selected_clients_on_both_workers_follow_verified_reply_rules() -> Result<
                         )
                         .await?;
                         stream.write_all(&owner.to_be_bytes()).await?;
-                        let payload: Vec<_> = (0..MIB)
-                            .map(|offset| (offset as u8).wrapping_mul(31) ^ 0xa5)
-                            .collect();
-                        let (mut reader, mut writer) = stream.split();
-                        let send = async {
-                            writer.write_all(&payload).await?;
-                            writer.close().await?;
-                            Ok::<(), anyhow::Error>(())
-                        };
-                        let receive = async {
-                            let mut echo = Vec::new();
-                            reader.read_to_end(&mut echo).await?;
-                            ensure!(echo == payload, "RSS-selected client echo mismatch");
-                            Ok::<(), anyhow::Error>(())
-                        };
-                        tokio::try_join!(send, receive)?;
-                        Ok::<(), anyhow::Error>(())
+                        client_echo(stream).await
                     });
                 }
                 while let Some(task) = tasks.join_next().await {
