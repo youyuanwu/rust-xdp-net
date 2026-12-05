@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Rust and AF_XDP tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: true
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Install native and networking dependencies
+        run: |
+          sudo -A apt-get update
+          sudo -A apt-get install --no-install-recommends -y \
+            build-essential pkg-config clang libclang-dev libelf-dev zlib1g-dev \
+            iproute2 ethtool
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9
+
+      - name: Lint workspace and integration target
+        run: cargo clippy --workspace --all-targets --features integration --locked -- -D warnings
+
+      - name: Check core without Tokio
+        run: cargo clippy -p xdp-net --lib --no-default-features --locked -- -D warnings
+
+      - name: Run unprivileged tests
+        run: cargo test --workspace --locked
+
+      - name: Check API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p xdp-net --no-deps --features tokio --locked
+
+      - name: Build networking test archive without privileges
+        run: cargo run -p xtask --locked -- archive
+
+      - name: Run isolated networking tests
+        run: target/debug/xtask run
