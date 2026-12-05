@@ -201,6 +201,25 @@ impl ReactorHandle {
         self.shared.borrow().sockets.iter().count()
     }
 
+    /// Advance this reactor's stack clock for controlled-time integration tests.
+    ///
+    /// Available only with `test-util`. The next reactor round sees the advance,
+    /// including TCP timers; this does not flush or replace neighbor entries.
+    /// Wall-clock cleanup deadlines and TCP port reuse holds remain unchanged.
+    #[cfg(feature = "test-util")]
+    pub fn advance_stack_time(&self, duration: Duration) -> io::Result<()> {
+        let mut shared = self.shared.borrow_mut();
+        shared.check()?;
+        let started = shared.started.checked_sub(duration).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "stack clock advance overflow")
+        })?;
+        i64::try_from(started.elapsed().as_micros()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "stack clock advance overflow")
+        })?;
+        shared.started = started;
+        Ok(())
+    }
+
     /// Stop the reactor and wake pending socket operations with `BrokenPipe`.
     ///
     /// For graceful shutdown, first close/drop the sockets and wait for
@@ -406,5 +425,37 @@ mod tests {
             shared.reap().is_err(),
             "unsent resets must not be silently discarded"
         );
+    }
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn stack_clock_advance_rejects_overflow_and_stopped_reactors_without_mutation() {
+        let mut device = Loopback::new(Medium::Ethernet);
+        let interface = Interface::new(
+            Config::new(EthernetAddress([2, 0, 0, 0, 0, 1]).into()),
+            &mut device,
+            StackInstant::ZERO,
+        );
+        let handle = ReactorHandle {
+            shared: Rc::new(RefCell::new(Shared::new(interface))),
+        };
+        let started = handle.shared.borrow().started;
+        assert_eq!(
+            handle.advance_stack_time(Duration::MAX).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(handle.shared.borrow().started, started);
+        handle.advance_stack_time(Duration::from_secs(61)).unwrap();
+        assert!(handle.shared.borrow().started.elapsed() >= Duration::from_secs(61));
+        let advanced = handle.shared.borrow().started;
+        handle.shutdown();
+        assert_eq!(
+            handle
+                .advance_stack_time(Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(handle.shared.borrow().started, advanced);
     }
 }

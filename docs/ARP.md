@@ -1,9 +1,9 @@
 # Multi-queue ARP design
 
 Status: implemented queue-zero, lock-free ARP transport for IPv4/Ethernet.
-Two-queue passive TCP and cross-queue neighbor resolution are verified on
-isolated native-XDP/copy-mode
-veths. End-to-end multi-worker expiry and control-saturation gates remain.
+Two-queue TCP and cross-queue neighbor resolution, expiry, and re-resolution
+are verified on isolated native-XDP/copy-mode veths, for on-link and gateway
+neighbors. Control-saturation gates remain.
 See [MultiQueue.md](MultiQueue.md) for the overall worker/steering design.
 
 ## Problem and decision
@@ -251,8 +251,18 @@ producer/consumer callback error/panic, and peer-controller panic after traffic.
 A real ARP request deliberately steered to queue one fails XdpApp, retains
 the cause in its returned error, and leaves no attachment.
 
-Still required: end-to-end expiry/re-resolution across actual worker devices,
-service-level saturation/disconnection under traffic, and physical-NIC/RSS
+The runner's on-link and routed-gateway expiry cases keep one TCP connection
+open on each worker. Initial and cached exact 1 MiB exchanges establish normal
+learning and reuse. Each worker then advances its own stack clock by 61 seconds,
+beyond smoltcp's 60-second neighbor lifetime, and exchanges another exact 1 MiB
+only after real wire ARP re-resolution. Queue one consumes the reply through
+queue zero's normal fan-out. Expiry is serialized and copied replies are drained
+before advancing the next worker, preventing the first refresh from masking the
+second expiry. Wire request deltas and balanced fan-out/consumption are required.
+The integration-only `test-util` hook changes timestamps, not cache contents;
+TCP idle timeouts are disabled for these persistent test connections.
+
+Still required: service-level saturation/disconnection under traffic, and physical-NIC/RSS
 evidence. The strict failure policy needs explicit redesign before claiming
 production overload resilience.
 

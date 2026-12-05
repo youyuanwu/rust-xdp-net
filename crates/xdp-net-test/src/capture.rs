@@ -212,6 +212,7 @@ pub struct Stats {
     pub arp_requests: u64,
     pub arp_replies: u64,
     pub arp_targets: HashSet<Ipv4Addr>,
+    pub arp_requests_by_target: HashMap<Ipv4Addr, u64>,
     pub tcp_packets: u64,
     pub tcp_destinations: HashSet<(Ipv4Addr, [u8; 6])>,
     pub zero_windows: u64,
@@ -232,8 +233,9 @@ impl Stats {
             self.arp_requests += u64::from(operation == 1);
             self.arp_replies += u64::from(operation == 2);
             if operation == 1 {
-                self.arp_targets
-                    .insert(Ipv4Addr::from(<[u8; 4]>::try_from(&frame[38..42])?));
+                let target = Ipv4Addr::from(<[u8; 4]>::try_from(&frame[38..42])?);
+                self.arp_targets.insert(target);
+                *self.arp_requests_by_target.entry(target).or_default() += 1;
             }
             return Ok(());
         }
