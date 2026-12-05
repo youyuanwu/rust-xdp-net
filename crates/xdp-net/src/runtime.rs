@@ -48,6 +48,8 @@ pub(crate) struct Shared {
     pub(crate) udp_rss: Option<crate::udp::RssConfig>,
     #[cfg(feature = "test-util")]
     arp_copies_paused: Option<bool>,
+    #[cfg(feature = "test-util")]
+    arp_endpoint_disconnect: Option<bool>,
     orphans: Vec<Orphan>,
     failure: Option<String>,
     shutdown: bool,
@@ -93,6 +95,8 @@ impl Shared {
             udp_rss: None,
             #[cfg(feature = "test-util")]
             arp_copies_paused: None,
+            #[cfg(feature = "test-util")]
+            arp_endpoint_disconnect: None,
             orphans: Vec::new(),
             failure: None,
             shutdown: false,
@@ -238,7 +242,7 @@ impl Shared {
     }
 }
 
-/// A snapshot updated after each completed reactor round.
+/// A snapshot updated after each completed round and during failure cleanup.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReactorStats {
     pub rounds: u64,
@@ -259,6 +263,17 @@ pub struct ReactorHandle {
 impl ReactorHandle {
     pub fn statistics(&self) -> ReactorStats {
         self.shared.borrow().statistics
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn record_device_statistics(&self, device: &XdpDevice) {
+        let mut shared = self.shared.borrow_mut();
+        shared.statistics = ReactorStats {
+            rounds: shared.statistics.rounds,
+            frames: device.packet_socket().frame_counts(),
+            counters: device.packet_socket().counters(),
+            arp: device.arp_stats(),
+        };
     }
 
     /// Number of live and closing sockets, including the listener backlog.
@@ -303,10 +318,35 @@ impl ReactorHandle {
         Ok(())
     }
 
+    /// Drop this queue's actual ARP ring endpoint on the next round with `test-util`.
+    ///
+    /// The device and application stay alive so the peer detects disconnection
+    /// through normal ARP ingress, rather than a synthetic worker error.
+    #[cfg(feature = "test-util")]
+    pub fn disconnect_arp_endpoint(&self) -> io::Result<()> {
+        let mut shared = self.shared.borrow_mut();
+        shared.check()?;
+        let requested = shared.arp_endpoint_disconnect.as_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ARP endpoint disconnection requires an ARP-sharing queue",
+            )
+        })?;
+        if *requested {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ARP endpoint disconnection already requested",
+            ));
+        }
+        *requested = true;
+        Ok(())
+    }
+
     /// Stop the reactor and wake pending socket operations with `BrokenPipe`.
     ///
     /// For graceful shutdown, first close/drop the sockets and wait for
     /// [`Self::socket_count`] to reach zero. This method aborts any sockets left.
+    /// TX draining has no deadline; drop the reactor future to cancel the wait.
     pub fn shutdown(&self) {
         let mut shared = self.shared.borrow_mut();
         shared.shutdown = true;
@@ -362,6 +402,7 @@ impl Reactor {
         {
             shared.arp_copies_paused =
                 (device.shares_arp() && device.queue_id() != 0).then_some(false);
+            shared.arp_endpoint_disconnect = device.shares_arp().then_some(false);
         }
         shared.statistics.frames = device.packet_socket().frame_counts();
         Self {
@@ -427,7 +468,12 @@ impl Reactor {
         device.progress()?;
         let mut shared = self.handle.shared.borrow_mut();
         #[cfg(feature = "test-util")]
-        device.set_arp_copies_paused(shared.arp_copies_paused.unwrap_or(false));
+        {
+            device.set_arp_copies_paused(shared.arp_copies_paused.unwrap_or(false));
+            if shared.arp_endpoint_disconnect == Some(true) {
+                device.disconnect_arp_endpoint();
+            }
+        }
         let timestamp = StackInstant::from_micros(
             i64::try_from(shared.started.elapsed().as_micros())
                 .context("reactor clock overflow")?,
@@ -460,9 +506,24 @@ impl Reactor {
     ///
     /// This continuously polls and cooperatively yields; idle CPU use is intentional.
     /// Device and close-timeout failures stop the reactor and wake all pending I/O.
+    /// Shutdown waits for TX reclamation without a deadline. Drop this future
+    /// directly or abort its spawned task to cancel; dropping a JoinHandle only detaches.
     /// Dropping/cancelling this future also wakes sockets, but cannot flush packets.
     pub async fn run(mut self) -> Result<XdpDevice> {
-        let mut draining = None;
+        self.drive(true).await?;
+        Ok(self.device.take().expect("device is present"))
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) async fn run_retaining_device(mut self) -> (XdpDevice, Result<()>) {
+        // The runner cancels local tasks before draining this retained device.
+        let result = self.drive(false).await;
+        self.handle
+            .record_device_statistics(self.device.as_ref().expect("device is present"));
+        (self.device.take().expect("device is present"), result)
+    }
+
+    async fn drive(&mut self, drain_tx: bool) -> Result<()> {
         loop {
             if let Err(error) = self.tick() {
                 self.handle
@@ -472,20 +533,15 @@ impl Reactor {
                 return Err(error);
             }
             if self.handle.shared.borrow().shutdown {
-                let deadline = draining.get_or_insert_with(|| Instant::now() + CLOSE_TIMEOUT);
                 let counts = self
                     .device
                     .as_ref()
                     .expect("device is present")
                     .packet_socket()
                     .frame_counts();
-                if counts.tx_free == POOL_SIZE {
-                    return Ok(self.device.take().expect("device is present"));
+                if !drain_tx || counts.tx_free == POOL_SIZE {
+                    return Ok(());
                 }
-                ensure!(
-                    Instant::now() < *deadline,
-                    "reactor TX drain timed out: {counts:?}"
-                );
             }
             yield_now().await;
         }
@@ -557,6 +613,35 @@ mod tests {
         assert!(
             shared.reap().is_err(),
             "unsent resets must not be silently discarded"
+        );
+    }
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn arp_disconnect_rejects_missing_endpoints_duplicate_requests_and_failure() {
+        let mut device = Loopback::new(Medium::Ethernet);
+        let interface = Interface::new(
+            Config::new(EthernetAddress([2, 0, 0, 0, 0, 1]).into()),
+            &mut device,
+            StackInstant::ZERO,
+        );
+        let handle = ReactorHandle {
+            shared: Rc::new(RefCell::new(Shared::new(interface))),
+        };
+        assert_eq!(
+            handle.disconnect_arp_endpoint().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        handle.shared.borrow_mut().arp_endpoint_disconnect = Some(false);
+        handle.disconnect_arp_endpoint().unwrap();
+        assert_eq!(
+            handle.disconnect_arp_endpoint().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        handle.shutdown();
+        assert_eq!(
+            handle.disconnect_arp_endpoint().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
         );
     }
 

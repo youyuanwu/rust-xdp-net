@@ -154,9 +154,12 @@ worker devices with persistent connections, fresh wire ARP requests, and
 controlled stack time rather than long sleeps. The
 [ARP-focused cases](../crates/xdp-net-test/tests/networking/arp.rs) verify transient inbox overflow recovery
 also passes with live TCP: copies are dropped/countable, queue zero progresses,
-and queue one retries discovery before completing its transfer. Fatal control
-disconnection and active-open failure-under-traffic gates remain; these tests do not establish
-physical-NIC RSS. See [MultiQueue.md](MultiQueue.md) for scope.
+and queue one retries discovery before completing its transfer. Four additional
+TCP/UDP cases drop actual producer/consumer ARP endpoints with established flows
+and pending receive I/O. Queue-specific `BrokenPipe` wakeups, bounded group
+shutdown, socket/frame/TX reclamation and no attachment are required.
+Active-open failure-under-traffic and readiness/map-publication gates remain;
+these tests do not establish physical-NIC RSS. See [MultiQueue.md](MultiQueue.md) for scope.
 
 Optional `XdpApp::gateway` installs an IPv4 default route in every worker's
 smoltcp interface, without changing Linux routing or NIC configuration.
@@ -243,9 +246,11 @@ be established before calling this TCP scaling.
 - Optional `XdpApp` in `xdp-net` manages queue-local stacks and Tokio runtimes,
   passing `WorkerContext` to a user-supplied async factory. The factory can run
   servers, clients, or both; its future remains thread-local. Queue-zero ARP
-  lifetime is independent of when its application returns. Normal completion
-  waits for local socket closure, whereas requested shutdown cancels unfinished
-  callbacks and local tasks. Signals and CLI parsing stay in the application.
+  lifetime is independent of when its application returns. Once all callbacks
+  return, remaining sockets are aborted and local tasks cancelled before TX
+  recovery. Requested shutdown also cancels unfinished callbacks. Callbacks
+  must await application work they want completed before returning.
+  Signals and CLI parsing stay in the application.
   Stack startup is coordinated; listener readiness and external RSS/flow
   configuration remain caller responsibilities.
 - Keep three workspace crates: `xdp-net` for the production library,
@@ -418,8 +423,11 @@ per-connection close-timeout policy remain production-readiness work.
 The application normally drops listeners, closes/drops streams, and waits for
 zero sockets before requesting shutdown. Shutdown with live sockets or a
 reactor failure aborts them and wakes pending I/O with `BrokenPipe`.
-`Reactor::run()` returns its device after bounded TX draining. Cancelling the
-reactor future also wakes sockets, but cannot flush packets.
+`Reactor::run()` returns its device after TX draining without a deadline.
+Cancelling the reactor future also wakes sockets, but cannot flush packets.
+Drop that future directly or abort its spawned task; dropping a Tokio JoinHandle
+does not cancel it. XdpApp's blocking scoped-thread runner has no shutdown
+watchdog or forced thread cancellation and may wait indefinitely for completion.
 
 Initially the reactor and its sockets are thread-local. Document that they
 cannot be passed to `tokio::spawn` when they are not `Send`; use a local

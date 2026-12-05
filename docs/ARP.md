@@ -3,8 +3,8 @@
 Status: implemented queue-zero, lock-free ARP transport for IPv4/Ethernet.
 Two-queue TCP and cross-queue neighbor resolution, expiry, and re-resolution
 are verified on isolated native-XDP/copy-mode veths, for on-link and gateway
-neighbors. Transient inbox overflow recovery under TCP traffic is also verified;
-fatal disconnection under traffic remains a separate gate.
+neighbors. Transient inbox overflow recovery under TCP traffic and fatal
+producer/consumer disconnection with live TCP/UDP flows are also verified.
 See [MultiQueue.md](MultiQueue.md) for the overall worker/steering design.
 
 ## Problem and decision
@@ -163,8 +163,31 @@ and does not roll back previously enqueued copies.
 
 The device stores errors encountered by smoltcp's infallible device traits and
 surfaces them through `progress()`. The reactor returns the error and fails
-pending socket I/O. The worker coordinator must stop the group and preserve the
-cause; the test fixture does so. This fail-stop policy applies to broken
+pending socket I/O. XdpApp retains the failed device while stopping the group,
+allows ready socket errors to be observed before callback cancellation, then
+reclaims already queued TX without polling ARP again.
+It validates socket/frame reclamation and descriptors after cancelling local
+tasks, including on failure, and preserves both original and cleanup errors.
+After all callbacks finish, remaining sockets are aborted and leftover local
+tasks cancelled before TX recovery. Callbacks must await work they want completed
+before returning; an individual callback finishing keeps its reactor alive for
+the remaining workers. TX recovery and worker joining have no shutdown deadlines.
+The blocking runner can wait indefinitely; it does not abort the process or
+detach scoped worker threads. Caller-controlled cancellation requires dropping
+the lower-level reactor future or aborting its spawned task, not dropping a
+JoinHandle around the blocking runner.
+The [runner implementation](../crates/xdp-net/src/app.rs) separates reactor
+preparation, application lifecycle, and drain/validation. Worker orchestration
+joins both futures and drops the LocalSet before validating reclaimed resources;
+A single watched lifecycle state carries startup, shutdown, application
+completion, stopped-worker counts, and failure. The main thread prepares shared
+configuration, starts worker threads, broadcasts start, and joins them. Each
+worker retains its device and awaits that same Tokio `watch` on its existing
+runtime until all peers stop or the group fails; there is no separate worker-group
+framework, sleep-based polling, or new runtime. Local tasks are cancelled and
+resources validated before this wait. Failure notifications also release waiting
+peers after partial startup or a panic. TCP and UDP port reservations remain independent.
+This fail-stop policy applies to broken
 worker/steering invariants, not transient inbox congestion. It does not establish
 production overload resilience.
 
@@ -287,6 +310,22 @@ own exact 1 MiB transfer. Final counters require 17 enqueues/consumed copies and
 five drops, with no fatal ARP errors or leftover attachment. Only the isolated
 peer's interface suppresses automatic ARP replies for this controlled sequence.
 
+Four additional cases establish live flows on both queues, exchange sixteen
+exact 4 KiB TCP or 1 KiB UDP echoes per worker, and acknowledge pending receive
+I/O before fault injection. The integration-only `disconnect_arp_endpoint` hook
+drops the actual producer or consumer ring half on the next reactor round,
+without stopping that worker's device or synthesizing an error. Producer loss
+is detected by queue one's normal empty-inbox read; consumer loss is detected
+when queue zero receives a controlled wire ARP reply.
+
+The detecting worker's pending receive naturally repolls with `BrokenPipe`,
+the exact queue-specific cause, and one counted disconnection without overflow
+or wrong-queue errors. The runner cancels the other callback, validates zero
+sockets, TX reclamation, conserved RX ownership and valid descriptors, and joins
+both workers with no remaining attachment within three seconds of injection.
+These cases cover established flows awaiting input, not arbitrary-overload
+resilience or RSS-aware active-open worker failure.
+
 The [UDP server cases](../crates/xdp-net-test/tests/networking/udp.rs) reuse these
 same endpoints without additional caches or fan-out logic. Queue one replies
 from a cold cache before other flows begin, for both on-link and routed clients;
@@ -301,7 +340,7 @@ queue-zero ARP sharing and balanced producer/consumer counters remain required.
 UDP has no delivery acknowledgment or retransmission: application receive
 deadlines remain separate from neighbor discovery and group failure policy.
 
-Still required: fatal disconnection under traffic and physical-NIC/RSS evidence.
+Still required: active-open failure under traffic and physical-NIC/RSS evidence.
 This bounded recovery case is not arbitrary-overload or production scaling evidence.
 
 ARP sharing does not solve active-open TCP ownership: ARP-sharing reactors
