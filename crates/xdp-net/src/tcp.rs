@@ -21,6 +21,8 @@ use crate::runtime::ReactorHandle;
 
 pub(crate) mod ports;
 pub use ports::PortRegistry;
+mod rss;
+pub use rss::RssConfig;
 
 /// Per-socket bounded buffers and smoltcp's ingress/connection timeout.
 #[derive(Clone, Copy, Debug)]
@@ -179,8 +181,8 @@ impl TcpStream {
     /// Actively connect, reserving an exclusive ephemeral port in the reactor's
     /// shared registry. Cancellation releases the partially connected socket and
     /// its reservation through the reactor's bounded cleanup path.
-    /// ARP-sharing multi-queue reactors return `Unsupported` until reverse-flow
-    /// steering and cross-worker port ownership are implemented.
+    /// ARP-sharing multi-queue reactors require an explicit RSS placement policy;
+    /// without one they return `Unsupported` before allocating a socket or port.
     pub async fn connect(
         reactor: &ReactorHandle,
         remote: SocketAddrV4,
@@ -189,7 +191,7 @@ impl TcpStream {
         let handle = {
             let mut shared = reactor.shared.borrow_mut();
             shared.check()?;
-            if !shared.active_open_supported {
+            if !shared.active_open_supported && shared.rss.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "multi-queue active-open steering is not configured",
@@ -197,12 +199,29 @@ impl TcpStream {
             }
             shared.capacity(1)?;
             let mut socket = options.socket()?;
-            let lease = shared.ports.connect(shared.queue_id)?;
+            let local = shared
+                .interface
+                .get_source_address_ipv4(remote.ip())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "reactor has no IPv4 source address",
+                    )
+                })?;
+            let lease = if let Some(rss) = &shared.rss {
+                rss.check_unchanged()?;
+                let selector = rss.selector(SocketAddrV4::new(local, 0), remote);
+                shared.ports.connect_matching(shared.queue_id, |port| {
+                    selector.queue(port) == shared.queue_id
+                })?
+            } else {
+                shared.ports.connect(shared.queue_id)?
+            };
             socket
                 .connect(
                     shared.interface.context(),
                     (*remote.ip(), remote.port()),
-                    lease.port(),
+                    (local, lease.port()),
                 )
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             shared.add_socket(socket, lease)
@@ -486,6 +505,9 @@ mod tests {
         let ports = PortRegistry::default();
         let mut first = TestNetwork::with_ports(7, ports.clone());
         let second = TestNetwork::with_ports(2, ports);
+        let rss = RssConfig::from_verified_parameters(vec![0x6d; 16], vec![7, 2]).unwrap();
+        first.reactor.shared.borrow_mut().active_open_supported = false;
+        first.reactor.shared.borrow_mut().rss = Some(rss.clone());
         let mut cx = Context::from_waker(Waker::noop());
         let options = TcpOptions::default();
         let _first_listener = TcpListener::bind(&first.reactor, 49152, 1, options).unwrap();
@@ -505,6 +527,10 @@ mod tests {
                 })
                 .unwrap();
             assert_ne!(port, 49152);
+            assert_eq!(
+                rss.reply_queue(SocketAddrV4::new(*remote.ip(), port), remote),
+                7
+            );
             port
         };
         assert!(matches!(
@@ -521,6 +547,70 @@ mod tests {
         }
         assert_eq!(first.reactor.socket_count(), 1);
         TcpListener::bind(&second.reactor, port, 1, options).unwrap();
+    }
+
+    #[test]
+    fn no_rss_eligible_port_fails_without_reserving_or_creating_a_socket() {
+        let network = TestNetwork::with_ports(2, PortRegistry::default());
+        let mut shared = network.reactor.shared.borrow_mut();
+        shared.active_open_supported = false;
+        shared.rss = Some(RssConfig::from_verified_parameters(vec![0; 16], vec![7, 2]).unwrap());
+        drop(shared);
+        let mut connect = Box::pin(TcpStream::connect(
+            &network.reactor,
+            SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 8001),
+            TcpOptions::default(),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            connect.as_mut().poll(&mut cx),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::AddrNotAvailable
+        ));
+        assert_eq!(network.reactor.socket_count(), 0);
+        TcpListener::bind(&network.reactor, 49152, 1, TcpOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn connect_selects_the_destination_subnet_source_for_socket_and_rss() {
+        let local = Ipv4Addr::new(198, 51, 100, 2);
+        let remote = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 8001);
+        for rss_enabled in [false, true] {
+            let network = TestNetwork::with_ports(7, PortRegistry::default());
+            let config = RssConfig::from_verified_parameters(vec![0x6d; 16], vec![7, 2]).unwrap();
+            {
+                let mut shared = network.reactor.shared.borrow_mut();
+                shared.interface.update_ip_addrs(|addresses| {
+                    addresses.push(IpCidr::new(local.into(), 24)).unwrap();
+                });
+                if rss_enabled {
+                    shared.active_open_supported = false;
+                    shared.rss = Some(config.clone());
+                }
+            }
+            let mut connect = Box::pin(TcpStream::connect(
+                &network.reactor,
+                remote,
+                TcpOptions::default(),
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(connect.as_mut().poll(&mut cx).is_pending());
+            let shared = network.reactor.shared.borrow();
+            let endpoint = shared
+                .sockets
+                .iter()
+                .find_map(|(_, socket)| {
+                    let smoltcp::socket::Socket::Tcp(socket) = socket;
+                    socket.local_endpoint()
+                })
+                .unwrap();
+            assert_eq!(endpoint.addr, IpAddress::Ipv4(local));
+            if rss_enabled {
+                assert_eq!(
+                    config.reply_queue(SocketAddrV4::new(local, endpoint.port), remote),
+                    7
+                );
+            }
+        }
     }
 
     #[test]
