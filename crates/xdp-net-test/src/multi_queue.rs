@@ -15,7 +15,7 @@
 
 use std::{
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddrV4},
     thread,
     time::{Duration, Instant},
 };
@@ -115,10 +115,48 @@ impl UdpSteering {
         FlowSteering::install(Transport::Udp, remote, flows, service_port, false).map(Self)
     }
 
+    /// Install fixed-peer UDP reply rules before any userspace client sends.
+    pub fn for_active_opens_from(
+        remote: Ipv4Addr,
+        service_port: u16,
+        flows: &[(u16, usize)],
+    ) -> Result<Self> {
+        FlowSteering::install(Transport::Udp, remote, flows, service_port, true).map(Self)
+    }
+
     /// Read back each installed queue action and its actual packet count.
     pub fn packets(&self) -> Result<Vec<u64>> {
         self.0.packets()
     }
+}
+
+/// Independent bit-by-bit full IPv4 reply-tuple RSS reference for TCP/UDP tests.
+pub fn reference_reply_queue(
+    key: &[u8],
+    table: &[u32],
+    local: SocketAddrV4,
+    remote: SocketAddrV4,
+) -> Result<u32> {
+    ensure!(
+        key.len() >= 16 && table.len().is_power_of_two(),
+        "invalid RSS reference fixture"
+    );
+    let mut tuple = Vec::from(remote.ip().octets());
+    tuple.extend(local.ip().octets());
+    tuple.extend(remote.port().to_be_bytes());
+    tuple.extend(local.port().to_be_bytes());
+    let bit = |bytes: &[u8], index: usize| (bytes[index / 8] >> (7 - index % 8)) & 1;
+    let mut hash = 0u32;
+    for index in 0..96 {
+        if bit(&tuple, index) != 0 {
+            let mut window = 0;
+            for offset in 0..32 {
+                window = (window << 1) | u32::from(bit(key, index + offset));
+            }
+            hash ^= window;
+        }
+    }
+    Ok(table[hash as usize & (table.len() - 1)])
 }
 
 #[derive(Clone, Copy)]

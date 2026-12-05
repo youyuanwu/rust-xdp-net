@@ -2,27 +2,41 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io,
+    marker::PhantomData,
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-const FIRST_EPHEMERAL: u16 = 49152;
+use crate::protocol::{Protocol, Tcp};
+
+pub(crate) const FIRST_EPHEMERAL: u16 = 49152;
 // Match smoltcp's TCP CLOSE_DELAY while sockets are reaped before TIME_WAIT ends.
 pub(crate) const REUSE_DELAY: Duration = Duration::from_secs(10);
 
-/// Shared TCP port ownership for workers using one interface and local IPv4 address.
+/// Shared protocol-local port ownership for one interface and local IPv4 address.
 ///
 /// Clone this registry into each reactor in the group. Outbound connections
 /// exclusively reserve a local port, even for different remote endpoints.
 /// Listeners may share a port across distinct queue IDs, but not with connects.
 /// The registry coordinates reservations, not receive steering or kernel sockets.
 ///
-/// Keep the registry alive across reactor replacement to preserve port hold-downs.
+/// TCP retains close-time port holds; UDP leases are released without a hold.
+/// Keep the TCP registry alive across reactor replacement to preserve holds.
 /// A short mutex protects allocation/release only, never packet processing.
-#[derive(Clone, Default)]
-pub struct PortRegistry {
+#[derive(Clone)]
+pub struct PortRegistry<P: Protocol = Tcp> {
     inner: Arc<Mutex<Registry>>,
+    protocol: PhantomData<P>,
+}
+
+impl<P: Protocol> Default for PortRegistry<P> {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Registry::default())),
+            protocol: PhantomData,
+        }
+    }
 }
 
 struct Registry {
@@ -51,16 +65,16 @@ struct Reservation {
     reuse_after: Option<Instant>,
 }
 
-pub(crate) struct PortLease {
-    registry: PortRegistry,
+pub(crate) struct PortLease<P: Protocol = Tcp> {
+    registry: PortRegistry<P>,
     port: u16,
     queue: u32,
     reuse_after: Cell<Option<Instant>>,
 }
 
-impl PortRegistry {
-    pub(crate) fn listen(&self, queue: u32, port: u16) -> io::Result<Rc<PortLease>> {
-        let mut registry = self.inner.lock().expect("TCP port registry mutex poisoned");
+impl<P: Protocol> PortRegistry<P> {
+    pub(crate) fn listen(&self, queue: u32, port: u16) -> io::Result<Rc<PortLease<P>>> {
+        let mut registry = self.inner.lock().expect("port registry mutex poisoned");
         registry.expire(port, Instant::now());
         if let Some(reservation) = registry.reservations.get_mut(&port) {
             if reservation.kind != Kind::Listener
@@ -69,7 +83,7 @@ impl PortRegistry {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
-                    format!("TCP port {port} is already reserved"),
+                    format!("{} port {port} is already reserved", P::NAME),
                 ));
             }
         } else {
@@ -85,7 +99,7 @@ impl PortRegistry {
         Ok(self.lease(queue, port))
     }
 
-    pub(crate) fn connect(&self, queue: u32) -> io::Result<Rc<PortLease>> {
+    pub(crate) fn connect(&self, queue: u32) -> io::Result<Rc<PortLease<P>>> {
         self.connect_matching(queue, |_| true)
     }
 
@@ -93,8 +107,8 @@ impl PortRegistry {
         &self,
         queue: u32,
         mut eligible: impl FnMut(u16) -> bool,
-    ) -> io::Result<Rc<PortLease>> {
-        let mut registry = self.inner.lock().expect("TCP port registry mutex poisoned");
+    ) -> io::Result<Rc<PortLease<P>>> {
+        let mut registry = self.inner.lock().expect("port registry mutex poisoned");
         let now = Instant::now();
         for _ in FIRST_EPHEMERAL..=u16::MAX {
             let port = registry.next_port;
@@ -116,11 +130,14 @@ impl PortRegistry {
         }
         Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
-            format!("no eligible ephemeral TCP port available for queue {queue}"),
+            format!(
+                "no eligible ephemeral {} port available for queue {queue}",
+                P::NAME
+            ),
         ))
     }
 
-    fn lease(&self, queue: u32, port: u16) -> Rc<PortLease> {
+    fn lease(&self, queue: u32, port: u16) -> Rc<PortLease<P>> {
         Rc::new(PortLease {
             registry: self.clone(),
             port,
@@ -141,7 +158,7 @@ impl Registry {
     }
 }
 
-impl PortLease {
+impl<P: Protocol> PortLease<P> {
     pub(crate) fn port(&self) -> u16 {
         self.port
     }
@@ -153,17 +170,17 @@ impl PortLease {
     }
 }
 
-impl Drop for PortLease {
+impl<P: Protocol> Drop for PortLease<P> {
     fn drop(&mut self) {
         let mut registry = self
             .registry
             .inner
             .lock()
-            .expect("TCP port registry mutex poisoned");
+            .expect("port registry mutex poisoned");
         let reservation = registry
             .reservations
             .get_mut(&self.port)
-            .expect("live TCP lease must retain its reservation");
+            .expect("live port lease must retain its reservation");
         assert!(reservation.owners.remove(&self.queue));
         reservation.reuse_after = reservation.reuse_after.max(self.reuse_after.get());
         registry.expire(self.port, Instant::now());
@@ -173,6 +190,7 @@ impl Drop for PortLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tcp::PortRegistry;
     use std::{sync::Barrier, thread};
 
     #[test]

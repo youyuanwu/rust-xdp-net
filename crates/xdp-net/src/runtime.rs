@@ -20,10 +20,8 @@ use smoltcp::{
     time::Instant as StackInstant,
 };
 
-use crate::tcp::{
-    PortRegistry, RssConfig,
-    ports::{PortLease, REUSE_DELAY},
-};
+use crate::ports::{PortLease, REUSE_DELAY};
+use crate::tcp::{PortRegistry, RssConfig};
 use crate::{Counters, FrameCounts, POOL_SIZE, RING_SIZE, XdpDevice, arp::ArpStats};
 
 pub(crate) const MAX_SOCKETS: usize = 128;
@@ -39,12 +37,15 @@ pub(crate) struct Shared {
     pub(crate) sockets: SocketSet<'static>,
     pub(crate) started: Instant,
     pub(crate) ports: PortRegistry,
+    pub(crate) udp_ports: crate::udp::PortRegistry,
     pub(crate) queue_id: u32,
     pub(crate) port_leases: HashMap<SocketHandle, Rc<PortLease>>,
+    pub(crate) udp_port_leases: HashMap<SocketHandle, Rc<PortLease<crate::protocol::Udp>>>,
     pub(crate) udp_send_waiters: HashMap<SocketHandle, (usize, Waker)>,
     pub(crate) active_open_supported: bool,
     pub(crate) udp_supported: bool,
     pub(crate) rss: Option<RssConfig>,
+    pub(crate) udp_rss: Option<crate::udp::RssConfig>,
     #[cfg(feature = "test-util")]
     arp_copies_paused: Option<bool>,
     orphans: Vec<Orphan>,
@@ -60,18 +61,36 @@ impl Shared {
         Self::with_ports(interface, 0, PortRegistry::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn with_ports(interface: Interface, queue_id: u32, ports: PortRegistry) -> Self {
+        Self::with_port_registries(
+            interface,
+            queue_id,
+            ports,
+            crate::udp::PortRegistry::default(),
+        )
+    }
+
+    pub(crate) fn with_port_registries(
+        interface: Interface,
+        queue_id: u32,
+        ports: PortRegistry,
+        udp_ports: crate::udp::PortRegistry,
+    ) -> Self {
         Self {
             interface,
             sockets: SocketSet::new(vec![]),
             started: Instant::now(),
             ports,
+            udp_ports,
             queue_id,
             port_leases: HashMap::new(),
+            udp_port_leases: HashMap::new(),
             udp_send_waiters: HashMap::new(),
             active_open_supported: true,
             udp_supported: true,
             rss: None,
+            udp_rss: None,
             #[cfg(feature = "test-util")]
             arp_copies_paused: None,
             orphans: Vec::new(),
@@ -153,6 +172,16 @@ impl Shared {
         handle
     }
 
+    pub(crate) fn add_udp_socket(
+        &mut self,
+        socket: smoltcp::socket::udp::Socket<'static>,
+        lease: Rc<PortLease<crate::protocol::Udp>>,
+    ) -> SocketHandle {
+        let handle = self.sockets.add(socket);
+        self.udp_port_leases.insert(handle, lease);
+        handle
+    }
+
     fn hold_time_wait_port(&self, handle: SocketHandle) {
         if let Socket::Tcp(socket) = self.sockets.get(handle)
             && socket.state() == State::TimeWait
@@ -166,6 +195,7 @@ impl Shared {
         self.hold_time_wait_port(handle);
         self.sockets.remove(handle);
         self.port_leases.remove(&handle);
+        self.udp_port_leases.remove(&handle);
         self.udp_send_waiters.remove(&handle);
     }
 
@@ -305,7 +335,27 @@ impl Reactor {
     /// IDs. The registry does not configure steering or enable multi-queue connects.
     /// The optional Tokio application runner supplies a shared registry automatically.
     pub fn new_with_ports(device: XdpDevice, interface: Interface, ports: PortRegistry) -> Self {
-        let mut shared = Shared::with_ports(interface, device.queue_id(), ports);
+        Self::new_with_port_registries(
+            device,
+            interface,
+            ports,
+            crate::udp::PortRegistry::default(),
+        )
+    }
+
+    /// Construct a reactor sharing independent TCP and UDP port registries.
+    ///
+    /// Use the same pair across workers on one interface/local IPv4 address.
+    /// UDP leases have no TCP TIME_WAIT hold. The application runner supplies
+    /// both registries automatically; receive placement still requires RSS.
+    pub fn new_with_port_registries(
+        device: XdpDevice,
+        interface: Interface,
+        ports: PortRegistry,
+        udp_ports: crate::udp::PortRegistry,
+    ) -> Self {
+        let mut shared =
+            Shared::with_port_registries(interface, device.queue_id(), ports, udp_ports);
         shared.active_open_supported = !device.shares_arp();
         shared.udp_supported = !device.shares_arp();
         #[cfg(feature = "test-util")]
@@ -326,13 +376,13 @@ impl Reactor {
         self.handle.clone()
     }
 
-    /// Opt in to RSS-aware client ports using verified reply-placement parameters.
+    /// Opt in to TCP RSS-aware client ports using verified reply-placement parameters.
     ///
     /// Queried settings are re-read in their original namespace before each
     /// connect; that namespace and interface index must match this device.
     /// The deployment must keep RSS and overriding flow rules stable throughout
     /// connection lifetimes. This method does not install or modify NIC settings.
-    /// Configure once, before creating TCP sockets through the reactor handle.
+    /// Configure once, before creating sockets through the reactor handle.
     pub fn with_rss(self, rss: RssConfig) -> io::Result<Self> {
         let device = self.device.as_ref().expect("reactor owns its device");
         rss.validate_worker(device.interface_identity(), device.queue_id())?;
@@ -340,10 +390,31 @@ impl Reactor {
         if shared.rss.is_some() || shared.sockets.iter().next().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "configure RSS once, before creating any TCP sockets",
+                "configure TCP RSS once, before creating sockets",
             ));
         }
         shared.rss = Some(rss);
+        drop(shared);
+        Ok(self)
+    }
+
+    /// Opt in to fixed-peer UDP clients with independently verified UDP RSS.
+    ///
+    /// TCP RSS is a distinct policy type and does not enable UDP clients.
+    /// Configure once before creating sockets. The interface/namespace and
+    /// protocol-specific hash fields are rechecked before every new client.
+    /// No NIC settings are changed, and arbitrary `send_to` remains guarded.
+    pub fn with_udp_rss(self, rss: crate::udp::RssConfig) -> io::Result<Self> {
+        let device = self.device.as_ref().expect("reactor owns its device");
+        rss.validate_worker(device.interface_identity(), device.queue_id())?;
+        let mut shared = self.handle.shared.borrow_mut();
+        if shared.udp_rss.is_some() || shared.sockets.iter().next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configure UDP RSS once, before creating sockets",
+            ));
+        }
+        shared.udp_rss = Some(rss);
         drop(shared);
         Ok(self)
     }

@@ -1,26 +1,29 @@
 use crate::interface::{InterfaceIdentity, InterfaceQuery};
-use std::{io, net::SocketAddrV4, sync::Arc};
+use crate::protocol::{Protocol, Tcp};
+use std::{io, marker::PhantomData, net::SocketAddrV4, sync::Arc};
 
 mod linux;
 
-/// IPv4 TCP reply placement using untransformed Toeplitz RSS and a low-bit RETA index.
+/// Protocol-specific IPv4 reply placement using full-tuple Toeplitz and a low-bit RETA index.
 ///
 /// This is an opt-in deployment contract, not a hardware steering installer.
 /// Validate actual reply placement with a peer before deployment. No overriding
 /// flow rules or RSS contexts may change the predicted queue, and the settings
 /// must stay stable while connections and retained port ownership are live.
 #[derive(Clone, Debug)]
-pub struct RssConfig {
+pub struct RssConfig<P: Protocol = Tcp> {
     key: Arc<[u8]>,
     indirection: Arc<[u32]>,
     windows: Arc<[u32; 96]>,
     source: Option<Arc<InterfaceQuery>>,
+    protocol: PhantomData<P>,
 }
 
-impl RssConfig {
+impl<P: Protocol> RssConfig<P> {
     /// Read the interface's default RSS context with read-only Linux ethtool ioctls.
     ///
-    /// Requires Toeplitz, no input transformation, all four IPv4 TCP tuple fields,
+    /// Requires Toeplitz, no input transformation, all four IPv4 tuple fields
+    /// for this policy's transport protocol (TCP or UDP),
     /// a key of at least 16 bytes, and a nonempty power-of-two indirection table.
     /// Missing information is an error, never a guessed key or default table.
     /// The NIC must use the low hash bits to index this table. Query results do
@@ -64,10 +67,11 @@ impl RssConfig {
             indirection: indirection.into(),
             windows: Arc::new(windows),
             source: None,
+            protocol: PhantomData,
         })
     }
 
-    /// Predict the queue of remote-to-local packets, including the SYN-ACK.
+    /// Predict the queue of remote-to-local packets for this transport protocol.
     pub fn reply_queue(&self, local: SocketAddrV4, remote: SocketAddrV4) -> u32 {
         self.selector(local, remote).queue(local.port())
     }
@@ -82,6 +86,16 @@ impl RssConfig {
                 io::ErrorKind::InvalidInput,
                 "RSS table and configured worker queues must cover exactly the same queue IDs",
             ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn validate_interface(&self, interface: &str, queues: &[u32]) -> io::Result<()> {
+        self.validate_queues(queues)?;
+        let identity = InterfaceQuery::open(interface)?.identity;
+        for queue in queues {
+            self.validate_worker(identity, *queue)?;
         }
         Ok(())
     }
@@ -110,18 +124,25 @@ impl RssConfig {
 
     pub(crate) fn check_unchanged(&self) -> io::Result<()> {
         if let Some(source) = &self.source {
-            let current = linux::read(source)?;
+            let current = linux::read::<P>(source)?;
             if current.key != self.key || current.indirection != self.indirection {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "interface identity or RSS settings changed; refusing a new TCP connection",
+                    format!(
+                        "interface identity or RSS settings changed; refusing a new {} socket",
+                        P::NAME
+                    ),
                 ));
             }
         }
         Ok(())
     }
 
-    pub(crate) fn selector(&self, local: SocketAddrV4, remote: SocketAddrV4) -> PortSelector<'_> {
+    pub(crate) fn selector(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+    ) -> PortSelector<'_, P> {
         let mut tuple = [0; 10];
         tuple[..4].copy_from_slice(&remote.ip().octets());
         tuple[4..8].copy_from_slice(&local.ip().octets());
@@ -138,12 +159,12 @@ impl RssConfig {
     }
 }
 
-pub(crate) struct PortSelector<'a> {
-    config: &'a RssConfig,
+pub(crate) struct PortSelector<'a, P: Protocol> {
+    config: &'a RssConfig<P>,
     base: u32,
 }
 
-impl PortSelector<'_> {
+impl<P: Protocol> PortSelector<'_, P> {
     fn hash(&self, port: u16) -> u32 {
         let mut hash = self.base;
         for bit in 0..16 {
@@ -162,6 +183,7 @@ impl PortSelector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tcp::RssConfig;
 
     fn reference_config() -> RssConfig {
         // Microsoft's published RSS verification key and vectors, not NIC defaults.
