@@ -277,7 +277,7 @@ impl Drop for Impairment {
 pub fn serve_linux(listener: TcpListener, defer_echo: bool) -> Result<()> {
     listener.set_nonblocking(true)?;
     let started = Instant::now();
-    let (mut peer, _) = loop {
+    let (peer, _) = loop {
         match listener.accept() {
             Ok(peer) => break peer,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -290,6 +290,10 @@ pub fn serve_linux(listener: TcpListener, defer_echo: bool) -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     };
+    echo_linux_stream(peer, defer_echo)
+}
+
+pub fn echo_linux_stream(mut peer: TcpStream, defer_echo: bool) -> Result<()> {
     peer.set_nonblocking(false)?;
     peer.set_read_timeout(Some(Duration::from_secs(8)))?;
     peer.set_write_timeout(Some(Duration::from_secs(8)))?;

@@ -71,12 +71,25 @@ pub struct TcpSteering {
 impl TcpSteering {
     /// Steer ARP to queue zero and each declared client source port to its owner.
     pub fn new(flows: &[(u16, usize)]) -> Result<Self> {
+        Self::install(flows, 8000, false)
+    }
+
+    /// Steer Linux-server replies to declared userspace client ports.
+    ///
+    /// Install and verify these test-owned rules before any client sends a SYN.
+    /// This is explicit veth placement, not hardware RSS.
+    pub fn for_active_opens(service_port: u16, flows: &[(u16, usize)]) -> Result<Self> {
+        Self::install(flows, service_port, true)
+    }
+
+    fn install(flows: &[(u16, usize)], service_port: u16, replies: bool) -> Result<Self> {
+        ensure!(service_port != 0, "TCP service port must be nonzero");
         ensure!(!flows.is_empty(), "TCP steering needs declared flows");
         for (index, (port, queue)) in flows.iter().enumerate() {
             ensure!(*port != 0 && *queue < 2, "invalid TCP steering tuple");
             ensure!(
                 !flows[..index].iter().any(|(other, _)| other == port),
-                "duplicate TCP source port"
+                "duplicate declared TCP port"
             );
         }
         multiq("client0")?;
@@ -101,6 +114,11 @@ impl TcpSteering {
             ],
         )?;
         for (index, (port, queue)) in flows.iter().enumerate() {
+            let (source, destination) = if replies {
+                (service_port, *port)
+            } else {
+                (*port, service_port)
+            };
             command(
                 "tc",
                 &[
@@ -131,12 +149,12 @@ impl TcpSteering {
                     "match",
                     "ip",
                     "sport",
-                    &port.to_string(),
+                    &source.to_string(),
                     "0xffff",
                     "match",
                     "ip",
                     "dport",
-                    "8000",
+                    &destination.to_string(),
                     "0xffff",
                     "action",
                     "skbedit",
