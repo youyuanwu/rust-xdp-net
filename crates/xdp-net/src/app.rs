@@ -27,6 +27,7 @@ use crate::{
     arp::ArpFanout,
     runtime::{Reactor, ReactorHandle},
     tcp::{PortRegistry, RssConfig},
+    udp::{PortRegistry as UdpPortRegistry, RssConfig as UdpRssConfig},
 };
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -96,6 +97,7 @@ pub struct XdpApp {
     mode: XdpMode,
     shutdown: ShutdownHandle,
     rss: Option<RssConfig>,
+    udp_rss: Option<UdpRssConfig>,
 }
 
 impl XdpApp {
@@ -108,6 +110,7 @@ impl XdpApp {
             mode: XdpMode::Generic,
             shutdown: ShutdownHandle::default(),
             rss: None,
+            udp_rss: None,
         }
     }
 
@@ -143,6 +146,22 @@ impl XdpApp {
         self
     }
 
+    /// Enable fixed-peer UDP clients using a protocol-specific UDP RSS policy.
+    ///
+    /// Prefer `udp::RssConfig::query` on a dedicated NIC. All table queues need
+    /// workers; no NIC settings are changed. Ordinary UDP binds remain guarded.
+    ///
+    /// TCP and UDP policies cannot be interchanged:
+    /// ```compile_fail
+    /// use xdp_net::{XdpApp, tcp::RssConfig};
+    /// let tcp = RssConfig::from_verified_parameters(vec![0; 16], vec![0]).unwrap();
+    /// let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse().unwrap()).udp_rss(tcp);
+    /// ```
+    pub fn udp_rss(mut self, rss: UdpRssConfig) -> Self {
+        self.udp_rss = Some(rss);
+        self
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(!self.queues.is_empty(), "at least one queue is required");
         ensure!(
@@ -156,11 +175,10 @@ impl XdpApp {
             );
         }
         if let Some(rss) = &self.rss {
-            rss.validate_queues(&self.queues)?;
-            let identity = crate::interface::InterfaceQuery::open(&self.interface)?.identity;
-            for queue in &self.queues {
-                rss.validate_worker(identity, *queue)?;
-            }
+            rss.validate_interface(&self.interface, &self.queues)?;
+        }
+        if let Some(rss) = &self.udp_rss {
+            rss.validate_interface(&self.interface, &self.queues)?;
         }
         let address = self.address.address();
         ensure!(
@@ -243,6 +261,7 @@ impl XdpApp {
             drained: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
             ports: PortRegistry::default(),
+            udp_ports: UdpPortRegistry::default(),
         };
         thread::scope(|scope| {
             let mut workers = Vec::new();
@@ -321,6 +340,7 @@ struct Group {
     drained: AtomicUsize,
     failed: AtomicBool,
     ports: PortRegistry,
+    udp_ports: UdpPortRegistry,
 }
 
 fn interface_mac(interface: &str) -> Result<EthernetAddress> {
@@ -409,9 +429,17 @@ where
                     .add_default_ipv4_route(gateway)
                     .context("configure IPv4 default gateway")?;
             }
-            let mut reactor = Reactor::new_with_ports(device, interface, group.ports.clone());
+            let mut reactor = Reactor::new_with_port_registries(
+                device,
+                interface,
+                group.ports.clone(),
+                group.udp_ports.clone(),
+            );
             if let Some(rss) = &app.rss {
                 reactor = reactor.with_rss(rss.clone())?;
+            }
+            if let Some(rss) = &app.udp_rss {
+                reactor = reactor.with_udp_rss(rss.clone())?;
             }
             let handle = reactor.handle();
             let context = WorkerContext {

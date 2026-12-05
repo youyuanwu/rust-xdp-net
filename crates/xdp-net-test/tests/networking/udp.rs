@@ -13,7 +13,7 @@ use xdp_net::{
     XdpApp, XdpMode,
     runtime::ReactorStats,
     tcp::{TcpListener, TcpOptions},
-    udp::{MAX_DATAGRAM_SIZE, UdpOptions, UdpSocket},
+    udp::{MAX_DATAGRAM_SIZE, RssConfig as UdpRssConfig, UdpOptions, UdpSocket},
 };
 use xdp_net_test::{
     CLIENT, MIB, Network, ROUTED_PEER, SERVER,
@@ -25,6 +25,13 @@ const PORT: u16 = 9000;
 const ADDRESS: Ipv4Cidr = Ipv4Cidr::new(SERVER, 24);
 const DEADLINE: Duration = Duration::from_secs(3);
 const DATA_PACKETS: usize = 3 + MIB.div_ceil(MAX_DATAGRAM_SIZE);
+const CLIENT_SERVICE: u16 = 9001;
+const FIRST_CLIENT_PORT: u16 = 49152;
+const CLIENT_PORT_END: u16 = 49184;
+const UDP_RSS_KEY: [u8; 16] = [
+    0x4e, 0x57, 0x18, 0x95, 0x82, 0xd2, 0x27, 0x18, 0x46, 0x58, 0x9c, 0x00, 0xc6, 0x27, 0xc0, 0x86,
+];
+const UDP_RSS_TABLE: [u32; 4] = [1, 1, 0, 0];
 
 fn linux_socket(address: std::net::Ipv4Addr) -> Result<LinuxSocket> {
     linux_socket_at(address, 0)
@@ -458,6 +465,265 @@ fn multi_queue_server_case(network: &Network, routed: bool) -> Result<()> {
     ensure!(
         multi_queue::tcp_program_id(network)?.is_none(),
         "UDP workers left XDP attached"
+    );
+    Ok(())
+}
+
+fn udp_reply_queue(remote: SocketAddrV4, port: u16) -> Result<u32> {
+    multi_queue::reference_reply_queue(
+        &UDP_RSS_KEY,
+        &UDP_RSS_TABLE,
+        SocketAddrV4::new(SERVER, port),
+        remote,
+    )
+}
+
+#[test]
+fn connected_single_queue_client() -> Result<()> {
+    topology(false, |network| connected_clients(network, false, 1))
+}
+
+#[test]
+fn rss_clients_on_both_workers_follow_udp_reply_rules() -> Result<()> {
+    multi_queue_tcp_topology(|network| connected_clients(network, false, 2))
+}
+
+#[test]
+fn gateway_rss_clients_hash_the_remote_udp_peer() -> Result<()> {
+    routed_tcp_topology(2, |network| connected_clients(network, true, 2))
+}
+
+#[test]
+fn udp_rss_query_rejects_unreported_veth_without_attaching() -> Result<()> {
+    multi_queue_tcp_topology(|network| {
+        network.run_in_server(|| {
+            ensure!(
+                matches!(UdpRssConfig::query("server0"), Err(error) if error.kind() == io::ErrorKind::Unsupported),
+                "UDP RSS query guessed unreported veth settings"
+            );
+            Ok(())
+        })?;
+        ensure!(
+            multi_queue::tcp_program_id(network)?.is_none(),
+            "UDP RSS query attached XDP"
+        );
+        Ok(())
+    })
+}
+
+fn connected_clients(network: &Network, routed: bool, workers: u32) -> Result<()> {
+    let remote_ip = if routed { ROUTED_PEER } else { CLIENT };
+    let remote = SocketAddrV4::new(remote_ip, CLIENT_SERVICE);
+    let flows = (FIRST_CLIENT_PORT..CLIENT_PORT_END)
+        .map(|port| Ok((port, udp_reply_queue(remote, port)? as usize)))
+        .collect::<Result<Vec<_>>>()?;
+    if workers == 2 {
+        ensure!(
+            flows
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| pair[0].1 != pair[1].1),
+            "UDP fixture does not bound shared-cursor allocation"
+        );
+    }
+    if routed {
+        let gateway = SocketAddrV4::new(CLIENT, CLIENT_SERVICE);
+        ensure!(
+            (FIRST_CLIENT_PORT..CLIENT_PORT_END).any(|port| udp_reply_queue(remote, port).unwrap()
+                != udp_reply_queue(gateway, port).unwrap()),
+            "UDP fixture cannot distinguish remote-peer hashing from gateway hashing"
+        );
+    }
+    let steering = if workers == 2 {
+        Some(UdpSteering::for_active_opens_from(
+            remote_ip,
+            CLIENT_SERVICE,
+            &flows,
+        )?)
+    } else {
+        None
+    };
+    let per_worker = if workers == 2 { 4 } else { 1 };
+    let connections = workers as usize * per_worker;
+    let (reports, observed) = mpsc::sync_channel(workers as usize);
+    let (peer_reports, peer_observed) = mpsc::sync_channel(1);
+    let mut app = XdpApp::new("server0", ADDRESS);
+    if workers == 2 {
+        app = app.queues([1, 0]).mode(XdpMode::Native).udp_rss(
+            UdpRssConfig::from_verified_parameters(UDP_RSS_KEY.to_vec(), UDP_RSS_TABLE.to_vec())?,
+        );
+    }
+    if routed {
+        app = app.gateway(CLIENT);
+    }
+    let run = move || {
+        let peer = linux_socket_at(remote_ip, CLIENT_SERVICE)?;
+        network.with_app(
+            app,
+            move |worker| {
+                let reports = reports.clone();
+                async move {
+                    if workers == 2 {
+                        ensure!(
+                            matches!(UdpSocket::bind(&worker.reactor, 0, UdpOptions::default()),
+                                Err(error) if error.kind() == io::ErrorKind::Unsupported),
+                            "UDP RSS enabled unrestricted multi-queue binds"
+                        );
+                    }
+                    let _server = UdpSocket::bind_server(&worker.reactor, FIRST_CLIENT_PORT, UdpOptions::default())?;
+                    let _tcp = TcpListener::bind(&worker.reactor, FIRST_CLIENT_PORT + 1, 1, TcpOptions::default())?;
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for _ in 0..per_worker {
+                        let mut socket = UdpSocket::connect(&worker.reactor, remote, UdpOptions::default())?;
+                        let local = socket.local_addr()?;
+                        ensure!(
+                            *local.ip() == SERVER && local.port() != FIRST_CLIENT_PORT
+                                && (FIRST_CLIENT_PORT..CLIENT_PORT_END).contains(&local.port())
+                                && (workers == 1 || udp_reply_queue(remote, local.port())? == worker.queue_id),
+                            "UDP client port/source/placement mismatch: {local}"
+                        );
+                        tasks.spawn_local(async move {
+                            let mut bytes = 0;
+                            let mut buffer = [0; MAX_DATAGRAM_SIZE];
+                            for data in payloads() {
+                                timeout(DEADLINE, socket.send(&data)).await.context("connected UDP send deadline")??;
+                                let length = timeout(DEADLINE, socket.recv(&mut buffer))
+                                    .await.context("connected UDP receive deadline")??;
+                                ensure!(buffer[..length] == data, "connected UDP echo payload/boundary mismatch");
+                                bytes += length;
+                            }
+                            ensure!(bytes >= MIB, "connected UDP transfer below 1 MiB");
+                            drop(socket);
+                            Result::<SocketAddrV4>::Ok(local)
+                        });
+                    }
+                    let mut ports = Vec::new();
+                    let mut timer = tokio::time::interval(Duration::from_millis(1));
+                    let (mut ticks, mut max_gap, mut last) = (0, Duration::ZERO, Instant::now());
+                    while !tasks.is_empty() {
+                        tokio::select! {
+                            result = tasks.join_next() => {
+                                ports.push(result.context("missing UDP client task")?.context("UDP client task panicked")??);
+                            }
+                            _ = timer.tick() => {
+                                ticks += 1;
+                                max_gap = max_gap.max(last.elapsed());
+                                last = Instant::now();
+                            }
+                        }
+                    }
+                    ensure!(ticks > 0 && max_gap < Duration::from_millis(500), "UDP clients starved local timers");
+                    ensure!(worker.reactor.socket_count() == 2, "connected UDP client sockets accumulated");
+                    reports.try_send((worker.queue_id, ports, worker.reactor.statistics().arp))?;
+                    Ok(())
+                }
+            },
+            |_| {
+                let mut clients: Vec<(SocketAddrV4, _, usize)> = Vec::new();
+                let mut buffer = [0; MAX_DATAGRAM_SIZE + 1];
+                for _ in 0..connections * DATA_PACKETS {
+                    let (length, source) = peer.recv_from(&mut buffer)?;
+                    let SocketAddr::V4(source) = source else { anyhow::bail!("expected IPv4 UDP client"); };
+                    ensure!(
+                        *source.ip() == SERVER && source.port() != FIRST_CLIENT_PORT
+                            && (FIRST_CLIENT_PORT..CLIENT_PORT_END).contains(&source.port()),
+                        "incorrect Linux-observed UDP client endpoint {source}"
+                    );
+                    let slot = if let Some(slot) = clients.iter().position(|(local, _, _)| *local == source) {
+                        slot
+                    } else {
+                        ensure!(clients.len() < connections, "too many UDP client endpoints");
+                        clients.push((source, payloads(), 0));
+                        clients.len() - 1
+                    };
+                    let expected = clients[slot].1.next().context("UDP client sent excess datagrams")?;
+                    ensure!(buffer[..length] == expected, "Linux observed corrupt/reordered UDP payload");
+                    clients[slot].2 += length;
+                    ensure!(peer.send_to(&buffer[..length], source)? == length, "partial Linux UDP reply");
+                }
+                ensure!(clients.len() == connections, "missing connected UDP clients");
+                let mut report = Vec::new();
+                for (local, mut remaining, bytes) in clients {
+                    ensure!(remaining.next().is_none() && bytes >= MIB, "incomplete Linux UDP client transfer");
+                    report.push((local, if workers == 2 { udp_reply_queue(remote, local.port())? } else { 0 }));
+                }
+                peer_reports.try_send(report)?;
+                Ok(())
+            },
+        )
+    };
+    if routed {
+        network.run_in_peer(run)?;
+    } else {
+        run()?;
+    }
+    let mut assigned = std::collections::BTreeSet::<(SocketAddrV4, u32)>::new();
+    let mut arp = Vec::new();
+    for _ in 0..workers {
+        let (queue, ports, stats) = observed.recv_timeout(DEADLINE)?;
+        ensure!(ports.len() == per_worker, "missing UDP worker clients");
+        for local in ports {
+            ensure!(
+                !assigned
+                    .iter()
+                    .any(|(existing, _)| existing.port() == local.port()),
+                "UDP clients reused a local port across workers"
+            );
+            ensure!(
+                assigned.insert((local, queue)),
+                "duplicate UDP worker endpoint"
+            );
+        }
+        arp.push((queue, stats));
+    }
+    let peers = peer_observed.recv_timeout(DEADLINE)?;
+    ensure!(
+        assigned.len() == connections
+            && peers.len() == connections
+            && peers.iter().all(|entry| assigned.contains(entry)),
+        "UDP client ownership differs from Linux wire endpoints"
+    );
+    if let Some(steering) = &steering {
+        let counts = steering.packets()?;
+        for ((port, _), count) in flows.iter().zip(counts) {
+            let used = peers.iter().any(|(local, _)| local.port() == *port);
+            ensure!(
+                count == if used { DATA_PACKETS as u64 } else { 0 },
+                "UDP reply rule counter mismatch"
+            );
+        }
+        arp.sort_by_key(|(queue, _)| *queue);
+        ensure!(
+            arp[0].0 == 0
+                && arp[1].0 == 1
+                && arp[0].1.forwarded > 0
+                && arp[0].1.forwarded == arp[1].1.received,
+            "connected UDP clients did not share queue-zero ARP: {arp:?}"
+        );
+    }
+    network
+        .capture()
+        .wait(|stats| stats.udp_packets >= (2 * connections * DATA_PACKETS) as u64)?;
+    if routed {
+        network.capture().wait(|stats| {
+            stats.arp_targets.contains(&CLIENT)
+                && stats
+                    .udp_destinations
+                    .contains(&(ROUTED_PEER, [2, 0, 0, 0, 0, 1]))
+        })?;
+        ensure!(
+            !network
+                .capture()
+                .stats()?
+                .arp_targets
+                .contains(&ROUTED_PEER),
+            "connected UDP client ARPed its remote peer instead of gateway"
+        );
+    }
+    ensure!(
+        multi_queue::tcp_program_id(network)?.is_none(),
+        "connected UDP clients left XDP attached"
     );
     Ok(())
 }

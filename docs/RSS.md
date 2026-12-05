@@ -1,9 +1,11 @@
-# RSS-aware TCP active opens
+# RSS-aware TCP and fixed-peer UDP clients
 
 Status: shared port reservations, RSS-aware source-port selection, and read-only
 Linux RSS querying are implemented. Active opens pass deterministic two-worker
 veth reply steering, not physical-NIC RSS validation. Unconfigured ARP-sharing
-reactors still reject `connect` with `Unsupported`.
+reactors still reject TCP connects without a TCP policy. Fixed-peer UDP clients
+use the same typed hashing/registry implementation with a separate UDP policy;
+ordinary multi-queue UDP binds remain guarded.
 
 See [MultiQueue.md](MultiQueue.md) for worker/queue ownership and the remaining
 multi-queue acceptance gates, and [ARP.md](ARP.md) for queue-zero ARP delivery.
@@ -83,7 +85,7 @@ Existing single-queue `connect` behavior remains unchanged without RSS opt-in.
 
 ## Port ownership and lifecycle
 
-The [shared port registry](../crates/xdp-net/src/tcp/ports.rs) is an
+The [shared port registry](../crates/xdp-net/src/ports.rs) is an
 `Arc<Mutex<...>>` shared by all XdpApp workers. The mutex is held only for
 allocation/final release, never across an await or for packet I/O.
 
@@ -110,7 +112,7 @@ Keep the registry alive across replacement reactors if those holds must survive.
 
 ## Reply placement and allocation
 
-[`tcp::RssConfig`](../crates/xdp-net/src/tcp/rss.rs) predicts a reply queue from
+[`tcp::RssConfig`](../crates/xdp-net/src/rss.rs) predicts a reply queue from
 the full remote-to-local IPv4 TCP tuple:
 
 ```text
@@ -141,7 +143,7 @@ software `hash % worker_count` approximation is not acceptable.
 
 ## Linux query and deployment contract
 
-[RssConfig::query](../crates/xdp-net/src/tcp/rss/linux.rs) uses read-only Linux
+[RssConfig::query](../crates/xdp-net/src/rss/linux.rs) uses read-only Linux
 ethtool `GRXFH`/`GRSSH` ioctls for the default RSS context, not an external command.
 It reads the enabled IPv4 TCP hash fields, hash function, input transformation,
 full key, and indirection table.
@@ -175,6 +177,69 @@ ARP queue-zero delivery remains a separate prerequisite.
 Unsupported multi-queue placement returns an explicit error. The default
 active-open guard remains; explicit RSS policy configuration enables the
 implemented selection path. Do not silently downgrade to unverified placement.
+
+## Fixed-peer UDP clients
+
+```rust
+let udp_rss = xdp_net::udp::RssConfig::query("dedicated0")?;
+let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse()?)
+    .queues([0, 1]).mode(XdpMode::Native).udp_rss(udp_rss);
+// Inside the callback; UDP association has no handshake and sends no packet:
+let mut socket = xdp_net::udp::UdpSocket::connect(
+    &worker.reactor, remote, xdp_net::udp::UdpOptions::default(),
+)?;
+socket.send(&request).await?;
+let length = socket.recv(&mut response).await?;
+```
+
+`tcp::RssConfig` and `udp::RssConfig` are different concrete types behind the
+shared [RSS implementation](../crates/xdp-net/src/rss.rs). Their Linux queries
+use the corresponding IPv4 transport flow type, and rechecks require exactly
+that protocol's four-tuple fields. A TCP policy cannot enable UDP clients, nor
+can a UDP policy enable TCP active opens. Keys, RETA lookup, shape validation,
+namespace/interface binding, and unchanged-setting checks are otherwise shared.
+
+The runner similarly shares distinct typed TCP and UDP port registries using
+the [same allocation/lease mechanism](../crates/xdp-net/src/ports.rs).
+UDP services can share a fixed port across queue IDs; connected/ephemeral
+reservations are exclusive across the group and exclude service ports.
+TCP and UDP may use the same numeric port. UDP close/drop removes the socket
+and reservation immediately, without TCP's close/reset/TIME_WAIT holds.
+Low-level groups pass both registries to `Reactor::new_with_port_registries`
+and configure `with_udp_rss` before creating sockets.
+
+UDP `connect` selects the source address for its fixed peer and atomically
+reserves an eligible port before any datagram can be queued. It does not create
+an ICMP/error delivery channel or guarantee peer reachability. Sends to another
+peer are rejected, and receives filter exact peer IP/port before truncation.
+Foreign packets are discarded in bounded batches; a receive yields and wakes
+itself only when additional queued packets need filtering. Application receive
+deadlines remain necessary. This is peer association, not authentication.
+
+Ordinary multi-queue `bind`, including fixed-port clients, stays guarded even
+with UDP RSS configured. Fixed-port servers retain the explicit documented
+`bind_server` reply-ownership contract. Arbitrary peer changes would invalidate
+the chosen reverse tuple, so they are not supported by connected sockets.
+
+The [UDP acceptance cases](../crates/xdp-net-test/tests/networking/udp.rs) verify
+one single-queue client without RSS and eight simultaneous RSS-selected clients,
+four per worker, for both on-link and routed peers. Every client exchanges more
+than 1 MiB of exact empty/odd/max-size datagrams with Linux. One independent
+bit-by-bit reference is shared with TCP tests, while UDP uses its own fixture
+key/table and protocol-17 reply rules. Exact filter counts and Linux endpoints
+match each assigned worker; adjacent candidate ports alternate eligibility to
+bound shared-cursor scanning. The routed UDP fixture explicitly proves that
+hashing the gateway rather than the remote peer would select different queues.
+Service-port exclusion, unrelated TCP port occupancy, ARP sharing, timer
+progress, and complete runner teardown are retained.
+
+Unit cases verify peer filtering (IP and port) before truncation, continuation
+after the bounded filter budget, cancellation and empty datagrams, source
+selection, shared reservation exclusivity and immediate release, missing/wrong
+protocol policies, ineligible-port and invalid-input rollback. A compile-fail
+documentation test verifies policy type separation. UDP-specific querying also
+rejects unreported veth settings without attaching XDP. This is deterministic
+virtual placement, not physical-NIC UDP RSS acceptance.
 
 ## Verification and remaining gates
 

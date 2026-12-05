@@ -4,6 +4,7 @@ Status: partially implemented. Explicit queue/mode selection, isolated two-queue
 raw delivery, and queue-owning test workers are complete. Worker-local passive
 TCP, bounded ARP-reply fan-out, and opt-in RSS-aware client ports are implemented.
 Explicit fixed-port UDP servers also use these workers and ARP endpoints.
+Fixed-peer UDP clients now have their own RSS policy and shared UDP reservations.
 Active opens pass deterministic two-worker reply steering, not physical RSS.
 The remaining control-overload and active-open failure gates come before axum,
 HTTP/2, or tonic.
@@ -101,14 +102,14 @@ single-queue API, generic-XDP/copy-mode tests, and hyper HTTP/1.1 behavior.
 
 Not included: shared UMEM, application-level cross-thread stream handles,
 connection migration, dynamic worker resizing, CPU affinity, jumbo frames,
-hardware offloads, general UDP clients, or zero-copy. Multi-queue correctness is not a
+hardware offloads, arbitrary-peer UDP clients, or zero-copy. Multi-queue correctness is not a
 performance claim.
 
 ### Opt-in UDP service contract
 
 `UdpSocket::bind_server` permits the same fixed nonzero service port on every
 worker; duplicate binds within a worker remain errors and TCP ports are separate.
-Ordinary `UdpSocket::bind` still rejects ARP-sharing workers, even with TCP RSS.
+Ordinary `UdpSocket::bind` still rejects ARP-sharing workers, even with RSS.
 The explicit server API also works on one queue but never allocates an ephemeral
 port. It reuses the existing interface, bounded socket buffers, reactor, ARP
 sharing, gateway routing, and fail-stop group lifecycle.
@@ -121,6 +122,28 @@ different worker, so server opt-in is not an RSS-aware client policy.
 There is no cross-queue datagram forwarding, connection migration, shared UDP
 socket, or implicit NIC reconfiguration. UDP-specific NIC hashing and physical
 placement remain separate validation; TCP RSS parameters are insufficient.
+
+### Fixed-peer UDP clients
+
+`UdpSocket::connect` synchronously associates one peer without a handshake.
+On ARP-sharing workers it requires a distinct `udp::RssConfig` through
+`XdpApp::udp_rss` or `Reactor::with_udp_rss`. TCP and UDP reuse the same generic
+RSS/port allocation implementation, with separate policy and registry types.
+The UDP query/recheck reads IPv4 UDP fields; source address selection and a
+shared exclusive UDP lease precede any datagram enqueue.
+
+Connected sockets reject other destinations and filter receives by exact peer
+IP/port with bounded work. Their leases release immediately on close/drop,
+without TCP holds. Fixed UDP services are excluded; TCP port numbers are
+independent. Ordinary UDP binds remain guarded, and UDP RSS does not enable
+TCP connects. See [RSS.md](RSS.md#fixed-peer-udp-clients) for the deployment
+contract and protocol-specific source links.
+
+The UDP cases verify eight simultaneous clients, four per worker, each
+exchanging more than 1 MiB with on-link and routed Linux peers. Independent
+protocol-17 reverse rules, exact counters, endpoint/worker ownership, ARP
+sharing, timer progress, and full cleanup are required. The routed UDP fixture
+distinguishes remote-peer and gateway hashing. Physical-NIC RSS remains unproven.
 
 ## Relationship to DPDK RSS
 

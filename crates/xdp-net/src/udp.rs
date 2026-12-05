@@ -8,20 +8,21 @@ use std::{
 };
 
 use smoltcp::{
-    iface::SocketHandle,
-    socket::{
-        Socket,
-        udp::{self, RecvError, SendError},
-    },
+    iface::{Interface, SocketHandle},
+    socket::udp::{self, RecvError, SendError},
 };
 
-use crate::{MAX_PACKET_SIZE, runtime::ReactorHandle};
+use crate::{MAX_PACKET_SIZE, RING_SIZE, runtime::ReactorHandle};
 
 pub use smoltcp::socket::udp::UdpMetadata;
 
+/// Shared UDP port ownership, independent of TCP reservations and reuse holds.
+pub type PortRegistry = crate::ports::PortRegistry<crate::protocol::Udp>;
+/// IPv4 UDP full-tuple RSS policy; cannot be replaced with a TCP policy.
+pub type RssConfig = crate::rss::RssConfig<crate::protocol::Udp>;
+
 /// Maximum unfragmented UDP payload for this device's untagged 1500-byte IP MTU.
 pub const MAX_DATAGRAM_SIZE: usize = MAX_PACKET_SIZE - 14 - 20 - 8;
-const FIRST_EPHEMERAL: u16 = 49152;
 
 /// Independently bounded packet metadata slots and payload bytes per direction.
 ///
@@ -81,12 +82,13 @@ impl UdpOptions {
 pub struct UdpSocket {
     reactor: ReactorHandle,
     handle: Option<SocketHandle>,
+    peer: Option<SocketAddrV4>,
 }
 
 impl UdpSocket {
     /// Bind the reactor's first IPv4 address, allocating an ephemeral port for 0.
     ///
-    /// UDP ports are exclusive within this reactor, independent of TCP ports.
+    /// UDP ports are reserved in the shared UDP registry, independent of TCP.
     /// UDP and TCP share the reactor's 128-socket limit. ARP-sharing multi-queue
     /// reactors return `Unsupported`, even with TCP RSS configured, before
     /// allocating any socket or buffer; use [`Self::bind_server`] only for a
@@ -139,35 +141,73 @@ impl UdpSocket {
                 "reactor has no IPv4 address",
             )
         })?;
-        let in_use = |port| {
-            shared.sockets.iter().any(|(_, socket)| {
-                matches!(socket, Socket::Udp(socket) if socket.endpoint().port == port)
-            })
-        };
-        let port = if port == 0 {
-            (FIRST_EPHEMERAL..=u16::MAX)
-                .find(|port| !in_use(*port))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "no ephemeral UDP port available",
-                    )
-                })?
+        let lease = if port == 0 {
+            shared.udp_ports.connect(shared.queue_id)?
         } else {
-            if in_use(port) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("UDP port {port} is already bound"),
-                ));
-            }
-            port
+            shared.udp_ports.listen(shared.queue_id, port)?
         };
         let mut socket = options.socket()?;
-        socket.bind((local, port)).map_err(io::Error::other)?;
-        let handle = shared.sockets.add(socket);
+        socket
+            .bind((local, lease.port()))
+            .map_err(io::Error::other)?;
+        let handle = shared.add_udp_socket(socket, lease);
         Ok(Self {
             reactor: reactor.clone(),
             handle: Some(handle),
+            peer: None,
+        })
+    }
+
+    /// Allocate an exclusive ephemeral port and associate one fixed IPv4 peer.
+    ///
+    /// This is synchronous: UDP has no handshake and sends no packet here.
+    /// Multi-queue clients require an explicit UDP RSS policy, independently
+    /// of TCP RSS. Port selection/reservation is atomic across the shared UDP
+    /// registry. The source address is selected for the peer's subnet.
+    /// Other send destinations are rejected and foreign receive peers filtered.
+    /// Close/drop immediately release the reservation, without TIME_WAIT.
+    pub fn connect(
+        reactor: &ReactorHandle,
+        peer: SocketAddrV4,
+        options: UdpOptions,
+    ) -> io::Result<Self> {
+        let mut shared = reactor.shared.borrow_mut();
+        shared.check()?;
+        if !shared.udp_supported && shared.udp_rss.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "multi-queue UDP clients require a UDP RSS policy",
+            ));
+        }
+        shared.capacity(1)?;
+        Self::validate_peer(&shared.interface, peer)?;
+        let local = shared
+            .interface
+            .get_source_address_ipv4(peer.ip())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "reactor has no IPv4 source address",
+                )
+            })?;
+        let mut socket = options.socket()?;
+        let lease = if let Some(rss) = &shared.udp_rss {
+            rss.check_unchanged()?;
+            let selector = rss.selector(SocketAddrV4::new(local, 0), peer);
+            shared.udp_ports.connect_matching(shared.queue_id, |port| {
+                selector.queue(port) == shared.queue_id
+            })?
+        } else {
+            shared.udp_ports.connect(shared.queue_id)?
+        };
+        socket
+            .bind((local, lease.port()))
+            .map_err(io::Error::other)?;
+        let handle = shared.add_udp_socket(socket, lease);
+        Ok(Self {
+            reactor: reactor.clone(),
+            handle: Some(handle),
+            peer: Some(peer),
         })
     }
 
@@ -187,6 +227,49 @@ impl UdpSocket {
             ));
         };
         Ok(SocketAddrV4::new(address, endpoint.port))
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddrV4> {
+        self.reactor.shared.borrow().check()?;
+        self.handle()?;
+        self.peer.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "UDP socket has no connected peer",
+            )
+        })
+    }
+
+    pub async fn send(&mut self, data: &[u8]) -> io::Result<usize> {
+        let peer = self.peer_addr()?;
+        self.send_to(data, peer).await
+    }
+
+    pub fn try_send(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.try_send_to(data, self.peer_addr()?)
+    }
+
+    pub fn poll_send(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        self.poll_send_to(cx, data, self.peer_addr()?)
+    }
+
+    pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.peer_addr()?;
+        self.recv_from(buffer).await.map(|(length, _)| length)
+    }
+
+    pub fn try_recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.peer_addr()?;
+        self.try_recv_from(buffer).map(|(length, _)| length)
+    }
+
+    pub fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.peer_addr()?;
+        self.poll_recv_from(cx, buffer).map_ok(|(length, _)| length)
     }
 
     /// Queue an entire unicast datagram locally, waiting only for TX capacity.
@@ -227,23 +310,14 @@ impl UdpSocket {
     pub fn try_send_to(&mut self, data: &[u8], peer: SocketAddrV4) -> io::Result<usize> {
         let mut shared = self.reactor.shared.borrow_mut();
         shared.check()?;
-        let address = peer.ip();
-        if peer.port() == 0
-            || address.is_unspecified()
-            || address.is_multicast()
-            || address.is_broadcast()
-            || address.is_loopback()
-            || shared
-                .interface
-                .ip_addrs()
-                .iter()
-                .any(|cidr| matches!(cidr, smoltcp::wire::IpCidr::Ipv4(cidr) if cidr.broadcast() == Some(*address)))
-        {
+        Self::validate_peer(&shared.interface, peer)?;
+        if self.peer.is_some_and(|connected| connected != peer) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "UDP destination must be a unicast IPv4 address with a nonzero port",
+                "connected UDP socket cannot send to another peer",
             ));
         }
+        let address = peer.ip();
         let handle = self.handle()?;
         shared.udp_send_waiters.remove(&handle);
         let socket = shared.sockets.get_mut::<udp::Socket>(handle);
@@ -268,8 +342,9 @@ impl UdpSocket {
     ///
     /// Zero bytes denotes an empty datagram, never EOF. A short application
     /// buffer consumes the datagram and returns `InvalidData` for truncation.
-    /// Cancellation while pending consumes nothing. Full RX buffers lose
-    /// incoming datagrams without failing the reactor.
+    /// Cancellation while pending preserves matching datagrams. Full RX buffers lose
+    /// incoming datagrams without failing the reactor. Connected sockets discard
+    /// foreign peers in bounded batches, before checking application buffer size.
     pub async fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, UdpMetadata)> {
         poll_fn(|cx| self.poll_recv_from(cx, buffer)).await
     }
@@ -281,12 +356,12 @@ impl UdpSocket {
     ) -> Poll<io::Result<(usize, UdpMetadata)>> {
         match self.try_recv_from(buffer) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                self.reactor
-                    .shared
-                    .borrow_mut()
-                    .sockets
-                    .get_mut::<udp::Socket>(self.handle()?)
-                    .register_recv_waker(cx.waker());
+                let mut shared = self.reactor.shared.borrow_mut();
+                let socket = shared.sockets.get_mut::<udp::Socket>(self.handle()?);
+                socket.register_recv_waker(cx.waker());
+                if socket.can_recv() {
+                    cx.waker().wake_by_ref();
+                }
                 Poll::Pending
             }
             result => Poll::Ready(result),
@@ -296,18 +371,54 @@ impl UdpSocket {
     pub fn try_recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, UdpMetadata)> {
         let mut shared = self.reactor.shared.borrow_mut();
         shared.check()?;
-        shared
-            .sockets
-            .get_mut::<udp::Socket>(self.handle()?)
-            .recv_slice(buffer)
-            .map_err(|error| match error {
+        let socket = shared.sockets.get_mut::<udp::Socket>(self.handle()?);
+        for _ in 0..RING_SIZE {
+            let (data, metadata) = socket.recv().map_err(|error| match error {
                 RecvError::Exhausted => {
                     io::Error::new(io::ErrorKind::WouldBlock, "UDP RX buffer is empty")
                 }
                 RecvError::Truncated => {
                     io::Error::new(io::ErrorKind::InvalidData, "UDP datagram was truncated")
                 }
+            })?;
+            if self.peer.is_some_and(|peer| {
+                metadata.endpoint.addr != (*peer.ip()).into()
+                    || metadata.endpoint.port != peer.port()
+            }) {
+                continue;
+            }
+            if data.len() > buffer.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "UDP datagram was truncated",
+                ));
+            }
+            buffer[..data.len()].copy_from_slice(data);
+            return Ok((data.len(), metadata));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "UDP receive filter batch exhausted",
+        ))
+    }
+
+    fn validate_peer(interface: &Interface, peer: SocketAddrV4) -> io::Result<()> {
+        let address = peer.ip();
+        if peer.port() == 0
+            || address.is_unspecified()
+            || address.is_multicast()
+            || address.is_broadcast()
+            || address.is_loopback()
+            || interface.ip_addrs().iter().any(|cidr| {
+                matches!(cidr, smoltcp::wire::IpCidr::Ipv4(cidr) if cidr.broadcast() == Some(*address))
             })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP destination must be a unicast IPv4 address with a nonzero port",
+            ));
+        }
+        Ok(())
     }
 
     /// Immediately discard queued datagrams, wake waiters, and release the port.
@@ -330,8 +441,9 @@ impl Drop for UdpSocket {
 mod tests {
     use super::*;
     use crate::{
+        ports::FIRST_EPHEMERAL,
         runtime::{MAX_SOCKETS, Shared},
-        tcp::{RssConfig, TcpListener, TcpOptions},
+        tcp::{RssConfig as TcpRssConfig, TcpListener, TcpOptions},
     };
     use smoltcp::{
         iface::{Config, Interface},
@@ -367,6 +479,10 @@ mod tests {
 
     impl Network {
         fn new() -> Self {
+            Self::with_udp_ports(0, PortRegistry::default())
+        }
+
+        fn with_udp_ports(queue: u32, ports: PortRegistry) -> Self {
             let mut device = Loopback::new(Medium::Ethernet);
             let mut interface = Interface::new(
                 Config::new(EthernetAddress([2, 0, 0, 0, 0, 2]).into()),
@@ -378,7 +494,12 @@ mod tests {
             });
             Self {
                 reactor: ReactorHandle {
-                    shared: Rc::new(RefCell::new(Shared::new(interface))),
+                    shared: Rc::new(RefCell::new(Shared::with_port_registries(
+                        interface,
+                        queue,
+                        crate::tcp::PortRegistry::default(),
+                        ports,
+                    ))),
                 },
                 device,
                 millis: 0,
@@ -635,6 +756,187 @@ mod tests {
     }
 
     #[test]
+    fn connected_sends_are_peer_restricted_and_cancelled_receives_preserve_empty_datagrams() {
+        let mut network = Network::new();
+        let mut peer = network.bind(8001);
+        let remote = peer.local_addr().unwrap();
+        let mut client = UdpSocket::connect(&network.reactor, remote, SMALL).unwrap();
+        let local = client.local_addr().unwrap();
+        assert_eq!(client.peer_addr().unwrap(), remote);
+        assert_eq!(
+            client
+                .try_send_to(b"wrong", SocketAddrV4::new(LOCAL, 8002))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        client.try_send(b"connected").unwrap();
+        network.tick();
+        let mut buffer = [0; 32];
+        let (length, meta) = peer.try_recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..length], b"connected");
+        assert_eq!(meta.endpoint.port, local.port());
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut receive = Box::pin(client.recv(&mut buffer));
+            assert!(receive.as_mut().poll(&mut cx).is_pending());
+        }
+        peer.try_send_to(&[], local).unwrap();
+        network.tick();
+        assert_eq!(client.try_recv(&mut []).unwrap(), 0);
+        let mut receive = Box::pin(client.recv(&mut buffer));
+        assert!(receive.as_mut().poll(&mut cx).is_pending());
+        network.reactor.shutdown();
+        assert!(wakes.0.load(Ordering::SeqCst) > 0);
+        assert!(matches!(receive.as_mut().poll(&mut cx),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe));
+    }
+
+    #[test]
+    fn connected_filter_checks_address_and_port_before_truncation_and_yields_at_batch_limit() {
+        let mut network = Network::new();
+        let mut peer = network.bind(8001);
+        let mut foreign = network.bind(8002);
+        let mut client = UdpSocket::connect(
+            &network.reactor,
+            peer.local_addr().unwrap(),
+            UdpOptions {
+                rx_packets: RING_SIZE + 2,
+                rx_bytes: 128,
+                ..SMALL
+            },
+        )
+        .unwrap();
+        let local = client.local_addr().unwrap();
+        let other_ip = Ipv4Addr::new(198, 51, 100, 2);
+        let foreign_ip = {
+            let mut shared = network.reactor.shared.borrow_mut();
+            shared.interface.update_ip_addrs(|addresses| {
+                addresses.push(IpCidr::new(other_ip.into(), 24)).unwrap();
+            });
+            let mut socket = SMALL.socket().unwrap();
+            socket.bind((other_ip, 8001)).unwrap();
+            socket
+                .send_slice(b"wrong-address", (LOCAL, local.port()))
+                .unwrap();
+            shared.sockets.add(socket)
+        };
+        network.tick();
+        foreign.try_send_to(b"wrong-port", local).unwrap();
+        network.tick();
+        peer.try_send_to(b"ok", local).unwrap();
+        network.tick();
+        let mut buffer = [0; 2];
+        assert_eq!(client.try_recv(&mut buffer).unwrap(), 2);
+        assert_eq!(&buffer, b"ok");
+        network
+            .reactor
+            .shared
+            .borrow_mut()
+            .remove_socket(foreign_ip);
+        for _ in 0..RING_SIZE {
+            foreign.try_send_to(b"x", local).unwrap();
+            network.tick();
+        }
+        peer.try_send_to(b"ok", local).unwrap();
+        network.tick();
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut receive = Box::pin(client.recv(&mut buffer));
+        assert!(receive.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(receive.as_mut().poll(&mut cx), Poll::Ready(Ok(2))));
+    }
+
+    #[test]
+    fn rss_clients_share_exclusive_udp_ports_and_release_without_tcp_holds() {
+        let ports = PortRegistry::default();
+        let first = Network::with_udp_ports(0, ports.clone());
+        let second = Network::with_udp_ports(1, ports);
+        let rss = RssConfig::from_verified_parameters(vec![0x6d; 16], vec![1, 0]).unwrap();
+        let source = Ipv4Addr::new(198, 51, 100, 2);
+        for network in [&first, &second] {
+            let mut shared = network.reactor.shared.borrow_mut();
+            shared.udp_supported = false;
+            shared.udp_rss = Some(rss.clone());
+            shared.interface.update_ip_addrs(|addresses| {
+                addresses.push(IpCidr::new(source.into(), 24)).unwrap();
+            });
+        }
+        let _first_server = UdpSocket::bind_server(&first.reactor, FIRST_EPHEMERAL, SMALL).unwrap();
+        let _second_server =
+            UdpSocket::bind_server(&second.reactor, FIRST_EPHEMERAL, SMALL).unwrap();
+        let remote = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 8001);
+        let mut clients = Vec::new();
+        let mut assigned = std::collections::BTreeSet::new();
+        for index in 0..16 {
+            let network = if index % 2 == 0 { &first } else { &second };
+            let client = UdpSocket::connect(&network.reactor, remote, SMALL).unwrap();
+            let local = client.local_addr().unwrap();
+            assert_eq!(*local.ip(), source);
+            assert_ne!(local.port(), FIRST_EPHEMERAL);
+            assert!(assigned.insert(local.port()));
+            assert_eq!(
+                rss.reply_queue(local, remote),
+                network.reactor.shared.borrow().queue_id
+            );
+            clients.push(client);
+        }
+        let mut client = clients.remove(0);
+        let port = client.local_addr().unwrap().port();
+        assert!(matches!(
+            UdpSocket::bind_server(&second.reactor, port, SMALL),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse
+        ));
+        let _tcp = TcpListener::bind(&first.reactor, port, 1, TcpOptions::default()).unwrap();
+        client.close();
+        UdpSocket::bind_server(&second.reactor, port, SMALL).unwrap();
+    }
+
+    #[test]
+    fn connected_guard_uses_udp_policy_and_ineligible_or_invalid_clients_roll_back() {
+        let network = Network::with_udp_ports(1, PortRegistry::default());
+        let remote = SocketAddrV4::new(LOCAL, 8001);
+        {
+            let mut shared = network.reactor.shared.borrow_mut();
+            shared.udp_supported = false;
+            shared.rss =
+                Some(TcpRssConfig::from_verified_parameters(vec![0; 16], vec![1]).unwrap());
+        }
+        assert!(
+            matches!(UdpSocket::connect(&network.reactor, remote, SMALL),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported)
+        );
+        assert_eq!(network.reactor.socket_count(), 0);
+        network.reactor.shared.borrow_mut().udp_rss =
+            Some(RssConfig::from_verified_parameters(vec![0; 16], vec![0, 1]).unwrap());
+        assert!(
+            matches!(UdpSocket::connect(&network.reactor, remote, SMALL),
+            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable)
+        );
+        assert_eq!(network.reactor.socket_count(), 0);
+        UdpSocket::bind_server(&network.reactor, FIRST_EPHEMERAL, SMALL).unwrap();
+        network.reactor.shared.borrow_mut().udp_rss =
+            Some(RssConfig::from_verified_parameters(vec![0; 16], vec![1]).unwrap());
+        assert!(
+            matches!(UdpSocket::connect(&network.reactor, SocketAddrV4::new(LOCAL, 0), SMALL),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert!(
+            matches!(UdpSocket::connect(&network.reactor, remote, UdpOptions { tx_bytes: 0, ..SMALL }),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(network.reactor.socket_count(), 0);
+        let client = UdpSocket::connect(&network.reactor, remote, SMALL).unwrap();
+        let port = client.local_addr().unwrap().port();
+        drop(client);
+        UdpSocket::bind_server(&network.reactor, port, SMALL).unwrap();
+    }
+
+    #[test]
     fn server_binding_is_explicit_fixed_port_and_preserves_client_guards() {
         for multi_queue in [false, true] {
             let network = Network::new();
@@ -695,7 +997,8 @@ mod tests {
         {
             let mut shared = network.reactor.shared.borrow_mut();
             shared.udp_supported = false;
-            shared.rss = Some(RssConfig::from_verified_parameters(vec![0; 16], vec![0]).unwrap());
+            shared.rss =
+                Some(TcpRssConfig::from_verified_parameters(vec![0; 16], vec![0]).unwrap());
         }
         assert!(matches!(
             UdpSocket::bind(&network.reactor, 0, SMALL),
