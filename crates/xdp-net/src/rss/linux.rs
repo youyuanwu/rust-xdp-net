@@ -2,10 +2,10 @@ use std::{io, sync::Arc};
 
 use super::RssConfig;
 use crate::interface::InterfaceQuery;
+use crate::protocol::Protocol;
 
 const GET_FIELDS: u32 = 0x29;
 const GET_RSS: u32 = 0x46;
-const TCP_V4: u32 = 1;
 const FULL_TUPLE: u64 = 0xf0;
 const TOEPLITZ: u8 = 1;
 const HEADER_WORDS: usize = 6;
@@ -17,19 +17,19 @@ struct HashFields {
     fields: u64,
 }
 
-pub(super) fn query(interface: &str) -> io::Result<RssConfig> {
+pub(super) fn query<P: Protocol>(interface: &str) -> io::Result<RssConfig<P>> {
     let source = Arc::new(InterfaceQuery::open(interface)?);
-    let mut config = read(&source)?;
+    let mut config = read::<P>(&source)?;
     config.source = Some(source);
     Ok(config)
 }
 
-pub(super) fn read(source: &InterfaceQuery) -> io::Result<RssConfig> {
+pub(super) fn read<P: Protocol>(source: &InterfaceQuery) -> io::Result<RssConfig<P>> {
     source.check_identity()?;
     let mut request = source.request();
     let mut fields = HashFields {
         command: GET_FIELDS,
-        flow_type: TCP_V4,
+        flow_type: P::FLOW_TYPE,
         fields: 0,
     };
     // GRXFH without FLOW_RSS uses the legacy 16-byte cmd/flow_type/data ABI.
@@ -39,7 +39,8 @@ pub(super) fn read(source: &InterfaceQuery) -> io::Result<RssConfig> {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
-                "IPv4 TCP RSS fields {:#x} are not the full four-tuple",
+                "IPv4 {} RSS fields {:#x} are not the full four-tuple",
+                P::NAME,
                 fields.fields
             ),
         ));
@@ -62,12 +63,12 @@ pub(super) fn read(source: &InterfaceQuery) -> io::Result<RssConfig> {
     data[..HEADER_WORDS].copy_from_slice(&sizes);
     request.ifr_ifru.ifru_data = data.as_mut_ptr().cast();
     source.ioctl(0x8946, &mut request)?;
-    let config = decode(&data, entries, key_size)?;
+    let config = decode::<P>(&data, entries, key_size)?;
     source.check_identity()?;
     Ok(config)
 }
 
-fn decode(data: &[u32], entries: usize, key_size: usize) -> io::Result<RssConfig> {
+fn decode<P: Protocol>(data: &[u32], entries: usize, key_size: usize) -> io::Result<RssConfig<P>> {
     if data[2] as usize != entries || data[3] as usize != key_size {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -95,6 +96,7 @@ fn decode(data: &[u32], entries: usize, key_size: usize) -> io::Result<RssConfig
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Tcp;
 
     #[test]
     fn unsupported_hash_functions_transformations_and_changed_sizes_are_rejected() {
@@ -104,16 +106,16 @@ mod tests {
         data[6] = 7;
         data[7] = 2;
         data[4] = u32::from_ne_bytes([TOEPLITZ, 0, 0, 0]);
-        decode(&data, 2, 16).unwrap();
+        decode::<Tcp>(&data, 2, 16).unwrap();
         for (function, transformation) in [(0, 0), (2, 0), (TOEPLITZ, 1), (TOEPLITZ, 2)] {
             data[4] = u32::from_ne_bytes([function, transformation, 0, 0]);
             assert_eq!(
-                decode(&data, 2, 16).unwrap_err().kind(),
+                decode::<Tcp>(&data, 2, 16).unwrap_err().kind(),
                 io::ErrorKind::Unsupported
             );
         }
         data[4] = u32::from_ne_bytes([TOEPLITZ, 0, 0, 0]);
         data[2] = 4;
-        assert!(decode(&data, 2, 16).is_err());
+        assert!(decode::<Tcp>(&data, 2, 16).is_err());
     }
 }
