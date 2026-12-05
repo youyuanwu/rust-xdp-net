@@ -287,6 +287,13 @@ own exact 1 MiB transfer. Final counters require 17 enqueues/consumed copies and
 five drops, with no fatal ARP errors or leftover attachment. Only the isolated
 peer's interface suppresses automatic ARP replies for this controlled sequence.
 
+The [UDP server cases](../crates/xdp-net-test/tests/networking/udp.rs) reuse these
+same endpoints without additional caches or fan-out logic. Queue one replies
+from a cold cache before other flows begin, for both on-link and routed clients;
+balanced queue-zero forwarding/queue-one consumption and gateway wire evidence
+are required. UDP receive-inbox pressure drops only datagrams and does not stop
+either reactor or the ARP owner.
+
 Still required: fatal disconnection under traffic and physical-NIC/RSS evidence.
 This bounded recovery case is not arbitrary-overload or production scaling evidence.
 

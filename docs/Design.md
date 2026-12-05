@@ -6,6 +6,8 @@ hyper HTTP/1.1 interoperability through tokio-util compatibility are implemented
 Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
 queue-owning workers are also implemented. Two-queue passive TCP now verifies a
 shared address/port, stable flow ownership, and bounded ARP-reply sharing.
+Opt-in fixed-port UDP servers now verify two-worker flow ownership, ARP/gateway
+reuse, and receive-pressure isolation with deterministic UDP steering.
 RSS-aware multi-queue active opens are implemented and verified with explicit
 veth reply steering, not physical RSS. The remaining control/failure gates come before
 axum, HTTP/2, and tonic; those features are not implemented yet.
@@ -21,7 +23,8 @@ Build an AF_XDP-backed Rust networking library with capabilities similar to
 - Async TCP listeners and streams.
 - Integration with Tokio, hyper, axum, and tonic.
 - Multi-queue, queue-per-worker TCP scaling before further framework integration.
-- Single-queue async IPv4 UDP; multi-queue UDP remains separate.
+- Async IPv4 UDP and opt-in multi-queue fixed-port servers; general multi-queue
+  UDP clients remain separate.
 
 Replace the DPDK packet-I/O backend, not the TCP/IP stack. Functional parity and
 performance parity are separate goals. AF_XDP still involves kernel execution;
@@ -560,14 +563,19 @@ Add gates in increasing dependency order:
 4. tonic unary and streaming gRPC.
 
 Check exact bodies, large bodies, backpressure, cancellation, and graceful
-shutdown. Add client adapters, TLS, multi-queue UDP, QUIC, and HTTP/3 as separate follow-up
+shutdown. Add client adapters, TLS, multi-queue UDP clients, QUIC, and HTTP/3 as separate follow-up
 features, not prerequisites for the initial TCP milestone.
 
 Single-queue UDP now uses the existing smoltcp interface/reactor, dynamic ARP,
 and optional gateway. Its independent packet/byte bounds, datagram semantics,
 immediate close/drop, and Linux-peer evidence are described in the
-[README](../README.md#single-queue-udp). It does not enable multi-queue UDP:
-TCP RSS parameters are not evidence of UDP reply placement.
+[README](../README.md#single-queue-udp). Explicit fixed-port servers additionally
+opt in through `UdpSocket::bind_server` on every worker, retaining a documented
+stable-steering/reply-ownership contract rather than a reply token. Two-worker
+on-link/routed delivery and receive-pressure isolation now pass; see
+[MultiQueue.md](MultiQueue.md#opt-in-udp-service-contract).
+Ordinary multi-queue binds remain guarded. TCP RSS parameters are not evidence
+of UDP reply placement.
 
 ### 7. Native NIC operation
 
