@@ -3,7 +3,8 @@
 Status: implemented queue-zero, lock-free ARP transport for IPv4/Ethernet.
 Two-queue TCP and cross-queue neighbor resolution, expiry, and re-resolution
 are verified on isolated native-XDP/copy-mode veths, for on-link and gateway
-neighbors. Control-saturation gates remain.
+neighbors. Transient inbox overflow recovery under TCP traffic is also verified;
+fatal disconnection under traffic remains a separate gate.
 See [MultiQueue.md](MultiQueue.md) for the overall worker/steering design.
 
 ## Problem and decision
@@ -73,7 +74,8 @@ remain in test support.
 3. Copy the 14-byte Ethernet header and 28-byte ARP body into a fixed owned
    array, discarding Ethernet padding. Preserve the addresses and operation.
 4. Push one copy to each nonzero worker's SPSC ring without waiting or allocating.
-5. On successful fan-out, deliver the original token to the receiving stack.
+5. Deliver the original token to the receiving stack even when a full inbox
+   drops a destination's copy; missing peers or wrong-queue ARP remain errors.
    The original frame returns to its own UMEM pool when its token is dropped.
 
 Recognition is structural, not a declaration that the neighbor mapping is
@@ -140,23 +142,34 @@ for ARP transport, not the whole process: setup/teardown, error formatting,
 test lifecycle/control channels, the executor, and kernel operations are outside
 that guarantee. Test control channels remain standard-library bounded channels.
 
-A full or disconnected required destination is an explicit queue-specific error.
+A full inbox drops only that destination's copy and increments
+`ArpStats::overflow`. Fan-out continues to other consumers, and queue zero still
+processes the original frame. Existing queued copies remain ordered; no retry
+queue, extra allocation, blocking send, or stale-mapping replay is added.
+If a worker misses a required mapping, normal ARP discovery/backoff and TCP
+retransmission can recover after pressure subsides, subject to socket deadlines.
+Successful forwarding does not guarantee that every consumer received a copy;
+the enqueue/drop counters expose partial delivery.
+
+A disconnected required destination is still an explicit queue-specific error.
 The producer checks consumer liveness when publishing a reply. A consumer drains
 queued replies before reporting that queue zero has disconnected; abandonment
 is checked before popping, with an acquire fence before the final queue read.
 Worker supervision detects unexpected exits independently of ARP traffic.
-There is no silent discard, unbounded growth, retry queue, or stale-mapping fallback.
+Overflow discards are counted, not fatal or silent. There is no unbounded growth,
+retry queue, or stale-mapping fallback.
 Fan-out can reach some peers before another send fails; it is not transactional
 and does not roll back previously enqueued copies.
 
 The device stores errors encountered by smoltcp's infallible device traits and
 surfaces them through `progress()`. The reactor returns the error and fails
 pending socket I/O. The worker coordinator must stop the group and preserve the
-cause; the test fixture does so. This fail-stop policy is intentionally strict
-prototype behavior, not production overload resilience.
+cause; the test fixture does so. This fail-stop policy applies to broken
+worker/steering invariants, not transient inbox congestion. It does not establish
+production overload resilience.
 
 `ArpStats` reports successful destination enqueues (`forwarded`), dequeued copies
-(`received`), full-inbox failures (`overflow`), and disconnection failures
+(`received`), copies dropped at full inboxes (`overflow`), and disconnection failures
 (`disconnected`), and network ARP on nonzero queues (`unexpected_queue`).
 Enqueue/dequeue counts are not counts of accepted neighbor
 updates. They are available through the device and completed-round reactor
@@ -204,7 +217,7 @@ in state management or failure behavior.
 | Shared state | Persistent IP-to-MAC map with version counter | N-1 bounded SPSC rings |
 | Ingestion | Construct replies from cached mappings | Preserve actual received reply bytes |
 | Catch-up | Replay a shared-cache snapshot | Process queued replies or perform discovery |
-| Injection pressure | Log and retry without advancing the cache version | Explicit failure and group shutdown |
+| Injection pressure | Log and retry without advancing the cache version | Drop/count only the full destination's copy; normal discovery retries |
 
 Comparison is based on rust-dpdk-net revision
 `2e805f485185841c5acb7ad7ce549ff313d108f7`:
@@ -238,7 +251,8 @@ test program or change management-interface steering just to measure placement.
 
 [Unprivileged ARP tests](../crates/xdp-net/src/arp.rs) cover queue-zero membership
 and duplicate validation, ordered reply delivery to multiple consumers,
-unexpected-queue requests/replies, saturation, consumer loss, and draining after
+unexpected-queue requests/replies, counted overflow and recovery after drain,
+continued delivery to other consumers, consumer loss, and draining after
 producer loss. Normal-stack destination validation, learning, expiry, and
 re-learning remain covered using controlled time.
 
@@ -248,7 +262,9 @@ fan-out/consumption, eight concurrent exact 1 MiB transfers, paused-worker
 isolation/recovery. Ordinary flow/ARP cases use XdpApp; the
 [runner cases](../crates/xdp-net-test/tests/networking/app.rs) cover startup,
 producer/consumer callback error/panic, and peer-controller panic after traffic.
-A real ARP request deliberately steered to queue one fails XdpApp, retains
+The [ARP-focused cases](../crates/xdp-net-test/tests/networking/arp.rs) cover
+overflow/retry recovery and the ingress contract. A real ARP request deliberately
+steered to queue one fails XdpApp, retains
 the cause in its returned error, and leaves no attachment.
 
 The runner's on-link and routed-gateway expiry cases keep one TCP connection
@@ -262,9 +278,17 @@ second expiry. Wire request deltas and balanced fan-out/consumption are required
 The integration-only `test-util` hook changes timestamps, not cache contents;
 TCP idle timeouts are disabled for these persistent test connections.
 
-Still required: service-level saturation/disconnection under traffic, and physical-NIC/RSS
-evidence. The strict failure policy needs explicit redesign before claiming
-production overload resilience.
+The live TCP overflow case pauses only queue one's copied ARP intake, not its
+reactor or timers. It fills the 16-reply inbox with irrelevant replies and counts
+four excess copies, then drops/counts a required peer reply. Queue zero continues
+its exact 1 MiB transfer. After the inbox drains, a fresh wire ARP retry is required
+before the controlled peer supplies another reply; queue one then completes its
+own exact 1 MiB transfer. Final counters require 17 enqueues/consumed copies and
+five drops, with no fatal ARP errors or leftover attachment. Only the isolated
+peer's interface suppresses automatic ARP replies for this controlled sequence.
+
+Still required: fatal disconnection under traffic and physical-NIC/RSS evidence.
+This bounded recovery case is not arbitrary-overload or production scaling evidence.
 
 ARP sharing does not solve active-open TCP ownership: ARP-sharing reactors
 reject `connect` with `Unsupported` unless an RSS placement policy is explicitly

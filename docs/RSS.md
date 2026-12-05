@@ -222,7 +222,7 @@ retained query. Only the isolated dummy interface was modified.
 
 Still required: physical-NIC RSS acceptance with an approved dedicated interface
 and independent peer, active-open failure under traffic, and the remaining
-end-to-end control-overload gates in [MultiQueue.md](MultiQueue.md).
+fatal control-disconnection-under-traffic gates in [MultiQueue.md](MultiQueue.md).
 Virtual steering does not establish RSS behavior or performance scaling.
 
 ## F-Stack prior art

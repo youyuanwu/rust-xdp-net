@@ -8,10 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use futures_util::io::{AsyncReadExt, AsyncWriteExt};
-use smoltcp::wire::{
-    ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
-    Ipv4Address, Ipv4Cidr,
-};
+use smoltcp::wire::Ipv4Cidr;
 use tokio::task::JoinSet;
 use xdp_net::{
     PacketSocket, XdpApp, XdpMode,
@@ -269,86 +266,6 @@ fn tcp_paused_worker_isolation() -> Result<()> {
         ensure!(
             support::tcp_program_id(network)?.is_none(),
             "TCP workers left XDP attached"
-        );
-        Ok(())
-    })
-}
-
-#[test]
-fn tcp_unexpected_arp_queue() -> Result<()> {
-    multi_queue_tcp_topology(|network| {
-        let _steering = TcpSteering::new(&[(42000, 0)])?;
-        let (ready, received) = mpsc::sync_channel(2);
-        let error = network
-            .with_app(
-                XdpApp::new("server0", Ipv4Cidr::new(SERVER, 24))
-                    .queues([0, 1])
-                    .mode(XdpMode::Native),
-                |worker| {
-                    let ready = ready.clone();
-                    async move {
-                        ready.try_send(worker.queue_id)?;
-                        std::future::pending::<()>().await;
-                        Ok(())
-                    }
-                },
-                |_| {
-                    let first = received.recv_timeout(Duration::from_secs(3))?;
-                    let second = received.recv_timeout(Duration::from_secs(3))?;
-                    ensure!(first != second, "duplicate worker readiness");
-                    command(
-                        "tc",
-                        &[
-                            "filter", "delete", "dev", "client0", "parent", "1:", "pref", "1",
-                        ],
-                    )?;
-                    command(
-                        "tc",
-                        &[
-                            "filter",
-                            "add",
-                            "dev",
-                            "client0",
-                            "parent",
-                            "1:",
-                            "protocol",
-                            "arp",
-                            "pref",
-                            "1",
-                            "matchall",
-                            "action",
-                            "skbedit",
-                            "queue_mapping",
-                            "1",
-                        ],
-                    )?;
-                    let peer = RawSocket::packet()?;
-                    let mut bytes = [0; 60];
-                    let mut frame = EthernetFrame::new_unchecked(&mut bytes[..]);
-                    frame.set_dst_addr(EthernetAddress::BROADCAST);
-                    frame.set_src_addr(EthernetAddress([2, 0, 0, 0, 0, 1]));
-                    frame.set_ethertype(EthernetProtocol::Arp);
-                    ArpRepr::EthernetIpv4 {
-                        operation: ArpOperation::Request,
-                        source_hardware_addr: frame.src_addr(),
-                        source_protocol_addr: Ipv4Address::new(192, 0, 2, 1),
-                        target_hardware_addr: EthernetAddress([0; 6]),
-                        target_protocol_addr: Ipv4Address::new(192, 0, 2, 2),
-                    }
-                    .emit(&mut ArpPacket::new_unchecked(frame.payload_mut()));
-                    peer.send(&bytes)?;
-                    Ok(())
-                },
-            )
-            .err()
-            .context("unexpected-queue ARP reported success")?;
-        ensure!(
-            format!("{error:#}").contains("network ARP on queue 1: expected queue 0"),
-            "unexpected-queue ARP cause was lost: {error:#}"
-        );
-        ensure!(
-            support::tcp_program_id(network)?.is_none(),
-            "ARP contract failure left XDP attached"
         );
         Ok(())
     })

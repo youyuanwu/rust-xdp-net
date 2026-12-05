@@ -14,6 +14,7 @@ pub(crate) const ARP_FRAME_SIZE: usize = 42;
 pub struct ArpStats {
     pub forwarded: u64,
     pub received: u64,
+    /// Copies dropped because a destination inbox was full.
     pub overflow: u64,
     pub disconnected: u64,
     pub unexpected_queue: u64,
@@ -28,8 +29,9 @@ enum Endpoint {
 ///
 /// All devices must use the same Ethernet/IP identity. Pass each endpoint into
 /// its owning thread and attach it before polling. Network ARP must arrive on
-/// queue zero. Unexpected-queue ARP and missing/full required peers are errors;
-/// callers must stop the worker group rather than continue silently.
+/// queue zero. Full inboxes drop only that destination's copy and increment
+/// [`ArpStats::overflow`]. Unexpected-queue ARP and missing required peers are
+/// errors; callers must stop the worker group.
 pub struct ArpFanout {
     queue: u32,
     endpoint: Endpoint,
@@ -114,7 +116,6 @@ impl ArpFanout {
                 Ok(()) => self.stats.forwarded += 1,
                 Err(rtrb::PushError::Full(_)) => {
                     self.stats.overflow += 1;
-                    bail!("ARP queue 0 -> queue {queue}: inbox full");
                 }
             }
         }
@@ -205,18 +206,51 @@ mod tests {
     }
 
     #[test]
-    fn saturation_and_disconnect_are_errors() -> Result<()> {
+    fn overflow_drops_only_full_destinations_and_recovers_after_drain() -> Result<()> {
+        let mut endpoints = ArpFanout::new(&[0, 1, 2])?;
+        let mut fast = endpoints.pop().unwrap();
+        let mut slow = endpoints.pop().unwrap();
+        let mut producer = endpoints.pop().unwrap();
+        for sequence in 0..ARP_INBOX_CAPACITY {
+            let mut frame = reply();
+            frame[31] = sequence as u8 + 1;
+            producer.forward(&frame)?;
+            assert_eq!(fast.receive()?, Some(frame));
+        }
+        let mut dropped = reply();
+        dropped[31] = 99;
+        producer.forward(&dropped)?;
+        assert_eq!(producer.stats().overflow, 1);
+        assert_eq!(fast.receive()?, Some(dropped));
+        assert_eq!(
+            producer.stats().forwarded,
+            (ARP_INBOX_CAPACITY * 2 + 1) as u64
+        );
+        for sequence in 0..ARP_INBOX_CAPACITY {
+            let mut frame = reply();
+            frame[31] = sequence as u8 + 1;
+            assert_eq!(slow.receive()?, Some(frame));
+        }
+        assert!(slow.receive()?.is_none());
+        producer.forward(&dropped)?;
+        assert_eq!(slow.receive()?, Some(dropped));
+        assert_eq!(fast.receive()?, Some(dropped));
+        assert_eq!(producer.stats().overflow, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_is_fatal_even_when_the_inbox_was_full() -> Result<()> {
         let mut endpoints = ArpFanout::new(&[0, 1])?;
         let other = endpoints.pop().unwrap();
         let mut first = endpoints.pop().unwrap();
         for _ in 0..ARP_INBOX_CAPACITY {
             first.forward(&reply())?;
         }
-        assert!(format!("{:#}", first.forward(&reply()).unwrap_err()).contains("inbox full"));
-        assert_eq!(first.stats().overflow, 1);
         drop(other);
         assert!(format!("{:#}", first.forward(&reply()).unwrap_err()).contains("disconnected"));
         assert_eq!(first.stats().disconnected, 1);
+        assert_eq!(first.stats().overflow, 0);
         Ok(())
     }
 

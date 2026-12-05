@@ -40,6 +40,8 @@ pub(crate) struct Shared {
     pub(crate) port_leases: HashMap<SocketHandle, Rc<PortLease>>,
     pub(crate) active_open_supported: bool,
     pub(crate) rss: Option<RssConfig>,
+    #[cfg(feature = "test-util")]
+    arp_copies_paused: Option<bool>,
     orphans: Vec<Orphan>,
     failure: Option<String>,
     shutdown: bool,
@@ -63,6 +65,8 @@ impl Shared {
             port_leases: HashMap::new(),
             active_open_supported: true,
             rss: None,
+            #[cfg(feature = "test-util")]
+            arp_copies_paused: None,
             orphans: Vec::new(),
             failure: None,
             shutdown: false,
@@ -220,6 +224,24 @@ impl ReactorHandle {
         Ok(())
     }
 
+    /// Pause copied ARP ingress for controlled saturation tests with `test-util`.
+    ///
+    /// Only nonzero ARP-sharing queues support this control. It takes effect on
+    /// the next reactor round; network ingress, TCP, and timers keep running.
+    #[cfg(feature = "test-util")]
+    pub fn set_arp_copies_paused(&self, paused: bool) -> io::Result<()> {
+        let mut shared = self.shared.borrow_mut();
+        shared.check()?;
+        let control = shared.arp_copies_paused.as_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ARP copy pause requires a nonzero ARP-sharing queue",
+            )
+        })?;
+        *control = paused;
+        Ok(())
+    }
+
     /// Stop the reactor and wake pending socket operations with `BrokenPipe`.
     ///
     /// For graceful shutdown, first close/drop the sockets and wait for
@@ -254,6 +276,11 @@ impl Reactor {
     pub fn new_with_ports(device: XdpDevice, interface: Interface, ports: PortRegistry) -> Self {
         let mut shared = Shared::with_ports(interface, device.queue_id(), ports);
         shared.active_open_supported = !device.shares_arp();
+        #[cfg(feature = "test-util")]
+        {
+            shared.arp_copies_paused =
+                (device.shares_arp() && device.queue_id() != 0).then_some(false);
+        }
         shared.statistics.frames = device.packet_socket().frame_counts();
         Self {
             device: Some(device),
@@ -296,6 +323,8 @@ impl Reactor {
             .expect("reactor owns its device while running");
         device.progress()?;
         let mut shared = self.handle.shared.borrow_mut();
+        #[cfg(feature = "test-util")]
+        device.set_arp_copies_paused(shared.arp_copies_paused.unwrap_or(false));
         let timestamp = StackInstant::from_micros(
             i64::try_from(shared.started.elapsed().as_micros())
                 .context("reactor clock overflow")?,
