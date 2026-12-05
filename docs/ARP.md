@@ -168,7 +168,10 @@ allows ready socket errors to be observed before callback cancellation, then
 reclaims already queued TX without polling ARP again.
 It validates socket/frame reclamation and descriptors after cancelling local
 tasks, including on failure, and preserves both original and cleanup errors.
-Socket closing, TX recovery, and worker joining have no shutdown deadlines.
+After all callbacks finish, remaining sockets are aborted and leftover local
+tasks cancelled before TX recovery. Callbacks must await work they want completed
+before returning; an individual callback finishing keeps its reactor alive for
+the remaining workers. TX recovery and worker joining have no shutdown deadlines.
 The blocking runner can wait indefinitely; it does not abort the process or
 detach scoped worker threads. Caller-controlled cancellation requires dropping
 the lower-level reactor future or aborting its spawned task, not dropping a

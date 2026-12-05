@@ -510,19 +510,20 @@ impl Reactor {
     /// directly or abort its spawned task to cancel; dropping a JoinHandle only detaches.
     /// Dropping/cancelling this future also wakes sockets, but cannot flush packets.
     pub async fn run(mut self) -> Result<XdpDevice> {
-        self.drive().await?;
+        self.drive(true).await?;
         Ok(self.device.take().expect("device is present"))
     }
 
     #[cfg(feature = "tokio")]
     pub(crate) async fn run_retaining_device(mut self) -> (XdpDevice, Result<()>) {
-        let result = self.drive().await;
+        // The runner cancels local tasks before draining this retained device.
+        let result = self.drive(false).await;
         self.handle
             .record_device_statistics(self.device.as_ref().expect("device is present"));
         (self.device.take().expect("device is present"), result)
     }
 
-    async fn drive(&mut self) -> Result<()> {
+    async fn drive(&mut self, drain_tx: bool) -> Result<()> {
         loop {
             if let Err(error) = self.tick() {
                 self.handle
@@ -538,7 +539,7 @@ impl Reactor {
                     .expect("device is present")
                     .packet_socket()
                     .frame_counts();
-                if counts.tx_free == POOL_SIZE {
+                if !drain_tx || counts.tx_free == POOL_SIZE {
                     return Ok(());
                 }
             }

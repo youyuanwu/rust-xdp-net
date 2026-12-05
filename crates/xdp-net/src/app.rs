@@ -239,11 +239,12 @@ impl XdpApp {
     /// A successful callback does not stop its reactor until group shutdown, so
     /// queue zero can continue serving ARP. Errors/panics stop the entire group
     /// and are returned with queue context. When all callbacks finish normally,
-    /// the runner waits for their sockets to close before TX is drained.
+    /// remaining sockets are aborted and local tasks cancelled before TX is drained.
+    /// Callbacks must await application work they want to finish before returning.
     /// Explicit shutdown cancels unfinished callbacks and aborts sockets. On
     /// reactor failure, ready socket errors can be observed before cancellation.
     /// Local tasks are dropped, queued TX reclaimed, and workers joined in either case.
-    /// Socket closing, TX recovery, and worker joining have no shutdown deadlines.
+    /// TX recovery and worker joining have no shutdown deadlines.
     ///
     /// Use a dedicated interface, never the host uplink. No gateway is configured
     /// unless explicitly supplied with [`Self::gateway`].
@@ -510,24 +511,11 @@ where
         shutdown.cancelled().await;
         Ok::<(), anyhow::Error>(())
     };
-    let result = async {
-        tokio::select! {
-            biased;
-            result = work => result?,
-            () = shutdown.cancelled() => {}
-        }
-        let all_finished = {
-            let state = shutdown.state.borrow();
-            state.finished_applications == state.worker_count
-        };
-        if all_finished {
-            while handle.socket_count() != 0 {
-                crate::runtime::yield_now().await;
-            }
-        }
-        Ok(())
-    }
-    .await;
+    let result = tokio::select! {
+        biased;
+        result = work => result,
+        () = shutdown.cancelled() => Ok(())
+    };
     if result.is_err() {
         shutdown.fail();
     }

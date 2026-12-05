@@ -246,9 +246,11 @@ be established before calling this TCP scaling.
 - Optional `XdpApp` in `xdp-net` manages queue-local stacks and Tokio runtimes,
   passing `WorkerContext` to a user-supplied async factory. The factory can run
   servers, clients, or both; its future remains thread-local. Queue-zero ARP
-  lifetime is independent of when its application returns. Normal completion
-  waits for local socket closure, whereas requested shutdown cancels unfinished
-  callbacks and local tasks. Signals and CLI parsing stay in the application.
+  lifetime is independent of when its application returns. Once all callbacks
+  return, remaining sockets are aborted and local tasks cancelled before TX
+  recovery. Requested shutdown also cancels unfinished callbacks. Callbacks
+  must await application work they want completed before returning.
+  Signals and CLI parsing stay in the application.
   Stack startup is coordinated; listener readiness and external RSS/flow
   configuration remain caller responsibilities.
 - Keep three workspace crates: `xdp-net` for the production library,

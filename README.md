@@ -96,8 +96,9 @@ listener, or a framework.
 fails. A completed callback leaves its reactor alive until group shutdown,
 including queue zero's ARP owner. All stacks are prepared before callbacks
 start; readiness of application listeners is up to the application. Normal
-callback completion waits for sockets to close without a timeout; await
-application tasks before returning. External `shutdown.request()` cancels
+callback completion aborts remaining sockets and cancels leftover local tasks
+once every callback has finished; await application tasks before returning if
+they must complete. External `shutdown.request()` cancels
 unfinished callbacks, aborts sockets, and cancels remaining local tasks.
 `shutdown.cancelled().await` observes requests, including earlier requests,
 but does not guarantee time for asynchronous cleanup after notification.
@@ -110,7 +111,7 @@ RSS/TC rules. It configures no gateway unless explicitly requested.
 It inherits the calling thread's network namespace;
 MAC lookup uses the kernel namespace, not a possibly unrelated sysfs mount.
 A five-second startup acknowledgment deadline bounds readiness waits.
-Shutdown has no socket-close, TX-drain, or join deadline and no process-abort
+Shutdown has no TX-drain or join deadline and no process-abort
 watchdog. Normal device release waits for all reactors to stop; stalled TX or
 application code can make the blocking runner wait indefinitely. Dropping or
 aborting a task/`spawn_blocking` handle around `run` cannot cancel its OS threads.
@@ -542,8 +543,8 @@ selection, cross-worker exclusive UDP reservations, and TCP/UDP policy isolation
   rules. Source ports are distinct and actual rule counters prove both queues.
 - A read-only RSS query rejects unreported veth settings without attaching XDP.
 - Explicit shutdown cancels pending callbacks and unjoined local tasks.
-- Normal completion waits for a local task to release its UDP socket after six
-  seconds, beyond the former close/join deadlines, then verifies complete cleanup.
+- Normal completion cancels a permanently pending local task holding a UDP socket,
+  then verifies complete socket/frame cleanup and no remaining attachment.
 - Startup rollback prevents every callback if the first or a later queue cannot bind.
 - Errors and panics in either callback stop all workers and retain the queue/cause.
 - A Linux-peer controller panic after traffic on both queues still stops and
