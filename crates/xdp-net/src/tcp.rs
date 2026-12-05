@@ -19,10 +19,10 @@ use smoltcp::{
 
 use crate::runtime::ReactorHandle;
 
-pub(crate) mod ports;
-pub use ports::PortRegistry;
-mod rss;
-pub use rss::RssConfig;
+/// Shared TCP port ownership, independent of UDP reservations.
+pub type PortRegistry = crate::ports::PortRegistry<crate::protocol::Tcp>;
+/// IPv4 TCP full-tuple RSS policy; cannot be used as a UDP policy.
+pub type RssConfig = crate::rss::RssConfig<crate::protocol::Tcp>;
 
 /// Per-socket bounded buffers and smoltcp's ingress/connection timeout.
 #[derive(Clone, Copy, Debug)]
@@ -487,6 +487,8 @@ mod tests {
     fn multi_queue_connect_requires_reverse_steering_without_allocating_a_socket() {
         let network = TestNetwork::new();
         network.reactor.shared.borrow_mut().active_open_supported = false;
+        network.reactor.shared.borrow_mut().udp_rss =
+            Some(crate::udp::RssConfig::from_verified_parameters(vec![0; 16], vec![0]).unwrap());
         let mut connect = Box::pin(TcpStream::connect(
             &network.reactor,
             SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 8001),
@@ -522,7 +524,9 @@ mod tests {
                 .sockets
                 .iter()
                 .find_map(|(_, socket)| {
-                    let smoltcp::socket::Socket::Tcp(socket) = socket;
+                    let smoltcp::socket::Socket::Tcp(socket) = socket else {
+                        return None;
+                    };
                     socket.local_endpoint().map(|endpoint| endpoint.port)
                 })
                 .unwrap();
@@ -599,7 +603,9 @@ mod tests {
                 .sockets
                 .iter()
                 .find_map(|(_, socket)| {
-                    let smoltcp::socket::Socket::Tcp(socket) = socket;
+                    let smoltcp::socket::Socket::Tcp(socket) = socket else {
+                        return None;
+                    };
                     socket.local_endpoint()
                 })
                 .unwrap();
@@ -893,7 +899,9 @@ mod tests {
         }
         let shared = network.reactor.shared.borrow();
         assert!(shared.sockets.iter().all(|(_, socket)| {
-            let smoltcp::socket::Socket::Tcp(socket) = socket;
+            let smoltcp::socket::Socket::Tcp(socket) = socket else {
+                return false;
+            };
             socket.state() == State::Closed
         }));
         drop(shared);

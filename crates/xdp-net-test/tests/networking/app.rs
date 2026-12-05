@@ -35,22 +35,13 @@ const RSS_KEY: [u8; 16] = [
 const RSS_TABLE: [u32; 4] = [1, 0, 0, 1];
 
 fn reference_reply_queue(remote: Ipv4Addr, port: u16) -> u32 {
-    let mut tuple = Vec::from(remote.octets());
-    tuple.extend(SERVER.octets());
-    tuple.extend(8001u16.to_be_bytes());
-    tuple.extend(port.to_be_bytes());
-    let bit = |bytes: &[u8], index: usize| (bytes[index / 8] >> (7 - index % 8)) & 1;
-    let mut hash = 0u32;
-    for index in 0..96 {
-        if bit(&tuple, index) != 0 {
-            let mut window = 0;
-            for offset in 0..32 {
-                window = (window << 1) | u32::from(bit(&RSS_KEY, index + offset));
-            }
-            hash ^= window;
-        }
-    }
-    RSS_TABLE[hash as usize & 3]
+    multi_queue::reference_reply_queue(
+        &RSS_KEY,
+        &RSS_TABLE,
+        SocketAddrV4::new(SERVER, port),
+        SocketAddrV4::new(remote, 8001),
+    )
+    .expect("valid TCP RSS fixture")
 }
 
 async fn client_echo(stream: TcpStream) -> Result<()> {

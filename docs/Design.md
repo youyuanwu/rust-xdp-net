@@ -1,11 +1,15 @@
 # Design: AF_XDP-backed async networking
 
 Status: owned packet queues, sustained raw-I/O verification, smoltcp TCP/IP,
-a cooperative reactor with thread-local futures-io TCP, and
+a cooperative reactor with thread-local futures-io TCP and async IPv4 UDP, and
 hyper HTTP/1.1 interoperability through tokio-util compatibility are implemented.
 Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
 queue-owning workers are also implemented. Two-queue passive TCP now verifies a
 shared address/port, stable flow ownership, and bounded ARP-reply sharing.
+Opt-in fixed-port UDP servers now verify two-worker flow ownership, ARP/gateway
+reuse, and receive-pressure isolation with deterministic UDP steering.
+Fixed-peer UDP clients now reuse typed RSS/port allocation with UDP-specific
+querying, peer-filtered receive, and two-worker routed/on-link acceptance.
 RSS-aware multi-queue active opens are implemented and verified with explicit
 veth reply steering, not physical RSS. The remaining control/failure gates come before
 axum, HTTP/2, and tonic; those features are not implemented yet.
@@ -21,7 +25,8 @@ Build an AF_XDP-backed Rust networking library with capabilities similar to
 - Async TCP listeners and streams.
 - Integration with Tokio, hyper, axum, and tonic.
 - Multi-queue, queue-per-worker TCP scaling before further framework integration.
-- Eventually, UDP.
+- Async IPv4 UDP, opt-in multi-queue fixed-port servers, and fixed-peer
+  RSS-aware clients; arbitrary-peer multi-queue clients remain separate.
 
 Replace the DPDK packet-I/O backend, not the TCP/IP stack. Functional parity and
 performance parity are separate goals. AF_XDP still involves kernel execution;
@@ -560,8 +565,23 @@ Add gates in increasing dependency order:
 4. tonic unary and streaming gRPC.
 
 Check exact bodies, large bodies, backpressure, cancellation, and graceful
-shutdown. Add client adapters, TLS, UDP, QUIC, and HTTP/3 as separate follow-up
+shutdown. Add client adapters, TLS, arbitrary-peer UDP clients, QUIC, and HTTP/3 as separate follow-up
 features, not prerequisites for the initial TCP milestone.
+
+Single-queue UDP now uses the existing smoltcp interface/reactor, dynamic ARP,
+and optional gateway. Its independent packet/byte bounds, datagram semantics,
+immediate close/drop, and Linux-peer evidence are described in the
+[README](../README.md#single-queue-udp). Explicit fixed-port servers additionally
+opt in through `UdpSocket::bind_server` on every worker, retaining a documented
+stable-steering/reply-ownership contract rather than a reply token. Two-worker
+on-link/routed delivery and receive-pressure isolation now pass; see
+[MultiQueue.md](MultiQueue.md#opt-in-udp-service-contract).
+Fixed-peer clients separately use `UdpSocket::connect` with `XdpApp::udp_rss`;
+the TCP/UDP policies and registries share implementation but remain distinct
+types. On-link/routed eight-client tests match independent reverse rules and
+Linux endpoints, while exact peer filtering preserves bounded receive work.
+Ordinary multi-queue binds remain guarded. TCP RSS parameters are not evidence
+of UDP reply placement; see [RSS.md](RSS.md#fixed-peer-udp-clients).
 
 ### 7. Native NIC operation
 

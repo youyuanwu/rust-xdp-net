@@ -1,10 +1,12 @@
 # rust-xdp-net
 
-Linux AF_XDP packet I/O and thread-local async TCP using
+Linux AF_XDP packet I/O and thread-local async TCP/UDP using
 [xsk-rs](https://github.com/DouglasGray/xsk-rs), libxdp, and smoltcp.
 Tokio LocalSet and hyper HTTP/1.1 interoperability are verified.
 Two-queue raw delivery and worker-local passive TCP are verified, including
 shared-IP/port flow ownership and bounded ARP-reply sharing.
+Opt-in two-queue UDP servers verify the same worker/ARP infrastructure with
+fixed service ports and explicit flow steering.
 Axum, HTTP/2, and tonic follow only after per-queue
 ownership, flow steering, and ARP/neighbor handling are verified.
 See the [design](docs/Design.md) for the architecture and the dedicated
@@ -16,8 +18,8 @@ ownership.
 
 | Crate | Purpose |
 | --- | --- |
-| `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP, optional Tokio application runner |
-| `xdp-net-test` | Test-support library plus raw, TCP, and HTTP/1.1 integration tests |
+| `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP/UDP, optional Tokio application runner |
+| `xdp-net-test` | Test-support library plus raw, TCP, UDP, and HTTP/1.1 integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
 Integration tests run Rust code in-process with typed readiness/shutdown
@@ -83,8 +85,10 @@ app.run(|worker| async move {
 ```
 
 `WorkerContext` exposes `queue_id`, a local `reactor` handle for the existing
-`TcpListener::bind`/`TcpStream::connect` APIs, and a shared `shutdown` handle.
-The factory is `Send + Sync`, but its future and TCP sockets need not be `Send`.
+`TcpListener::bind`/`TcpStream::connect`, single-queue `UdpSocket::bind`, and
+opt-in fixed-port `UdpSocket::bind_server` APIs,
+and a shared `shutdown` handle.
+The factory is `Send + Sync`, but its future and TCP/UDP sockets need not be `Send`.
 `spawn_local` is available. The runner is not tied to an echo protocol, one
 listener, or a framework.
 
@@ -108,9 +112,144 @@ MAC lookup uses the kernel namespace, not a possibly unrelated sysfs mount.
 A five-second startup acknowledgment deadline bounds readiness waits.
 After shutdown, a five-second join deadline aborts rather than detaching a
 stuck worker, including one blocked by application code. Normal device release
-waits for all reactors to stop. Single-queue clients work; multi-queue active
-connects require an opt-in RSS placement policy and otherwise return `Unsupported`.
-The core device/reactor/TCP APIs remain usable without Tokio.
+waits for all reactors to stop. Single-queue TCP/UDP clients work; multi-queue
+TCP active connects require an opt-in RSS placement policy and otherwise return
+`Unsupported`. Ordinary multi-queue UDP binds remain unsupported; fixed-peer
+clients require their own UDP RSS policy.
+The core device/reactor/TCP/UDP APIs remain usable without Tokio.
+
+### Single-queue UDP
+
+[UdpSocket](crates/xdp-net/src/udp.rs) wraps a worker-local smoltcp socket,
+matching native DPDK's datagram operations without its thread-safe bridge:
+
+```rust
+use xdp_net::udp::{MAX_DATAGRAM_SIZE, UdpOptions, UdpSocket};
+
+let mut socket = UdpSocket::bind(&worker.reactor, 9000, UdpOptions::default())?;
+let mut buffer = [0; MAX_DATAGRAM_SIZE];
+let (length, metadata) = socket.recv_from(&mut buffer).await?;
+let smoltcp::wire::IpAddress::Ipv4(source) = metadata.endpoint.addr;
+socket.send_to(
+    &buffer[..length],
+    std::net::SocketAddrV4::new(source, metadata.endpoint.port),
+).await?;
+```
+
+Bind uses the reactor's first IPv4 address; port `0` allocates an ephemeral UDP
+port. Duplicate UDP binds are rejected within a reactor, while TCP may use the
+same numeric port. Both protocols share the 128-socket limit. `UdpOptions`
+separately bounds RX/TX metadata slots (1..=1024) and payload bytes
+(1..=1048576 per direction); defaults are 16 packets and 23552 bytes each.
+
+`send_to` enqueues a whole datagram locally, not a delivery acknowledgment.
+Empty datagrams are valid. Sends larger than 1472 bytes (untagged 1500-byte
+IPv4 MTU) or total TX capacity fail immediately. Async sends wait on temporary
+TX pressure; `try_send_to` returns `WouldBlock`. `recv_from` returns sender and
+local-destination metadata; a short application buffer consumes the datagram
+and returns `InvalidData`, never a successful partial receive. A zero-length
+receive is an empty datagram, not EOF. `try_recv_from` and poll variants are
+also available. Cancelled pending sends enqueue nothing; cancelled receives
+preserve matching datagrams.
+
+Operations require exclusive mutable access; sockets remain `!Send`/`!Sync`.
+The existing reactor, dynamic ARP, and optional gateway handle packet delivery.
+Use application receive deadlines: UDP does not retry lost datagrams or
+provide TCP-style connection failures. RX overflow loses datagrams without
+failing the reactor; current AF_XDP statistics are not per-socket overflow counts.
+Reactor failure/shutdown wakes pending operations with `BrokenPipe`.
+`close`/drop immediately discard queued datagrams and release the port, with no
+TIME_WAIT hold. There is no flush or graceful delivery guarantee, matching the
+native DPDK API; finish application-level exchanges before dropping the socket.
+
+ARP-sharing multi-queue reactors reject ordinary `bind` before allocation,
+including fixed-port and ephemeral clients, even with TCP RSS configured.
+Fixed-peer clients instead use `connect` with a UDP-specific RSS policy.
+Fragmentation, multicast/broadcast sends, cross-thread bridges, and QUIC remain
+separate work.
+
+### Connected UDP and RSS-aware clients
+
+Associate one peer and allocate an exclusive ephemeral UDP port:
+
+```rust
+let mut socket = UdpSocket::connect(
+    &worker.reactor, "192.0.2.1:9001".parse()?, UdpOptions::default(),
+)?;
+socket.send(b"request").await?;
+let length = socket.recv(&mut buffer).await?;
+```
+
+`connect` is synchronous and performs no handshake or packet transmission.
+`peer_addr`, async/try/poll `send` and `recv` are available. The original
+`send_to`/`recv_from` methods also work, but a connected socket rejects other
+send destinations and filters receives by both peer IP and port. Filtering
+discards foreign datagrams before checking application-buffer truncation, in
+bounded batches that yield when more queued packets remain. Cancelling a
+pending receive preserves matching datagrams; foreign packets may already have
+been discarded. Peer filtering is not authentication.
+
+For multi-queue clients, opt in independently of TCP:
+
+```rust
+let rss = xdp_net::udp::RssConfig::query("dedicated0")?;
+let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse()?)
+    .queues([0, 1]).mode(XdpMode::Native).udp_rss(rss);
+```
+
+TCP and UDP RSS policies are distinct types sharing the same implementation.
+The UDP query checks the enabled IPv4 **UDP** full-tuple fields, not TCP fields.
+Missing settings fail explicitly; query success is not physical-placement
+verification. Externally verified parameters remain supported for deterministic
+steering. Settings and overriding flow rules must stay stable for socket
+lifetimes, and network ARP must enter queue zero.
+
+The runner shares separate TCP/UDP registries. UDP clients atomically reserve
+only free ports whose remote-to-local tuple maps to their worker, using the
+destination-selected source address and actual RETA entries. Fixed UDP service
+ports are excluded, while TCP may use the same numeric port independently.
+Close/drop release UDP reservations immediately with no TCP hold-down.
+Low-level groups share `udp::PortRegistry` through
+`Reactor::new_with_port_registries(...).with_udp_rss(rss)?`.
+
+This enables fixed-peer clients only: unrestricted multi-queue `bind` remains
+guarded and connected sockets cannot change peers. UDP still provides local
+enqueue, not delivery acknowledgment; use application receive deadlines.
+See [RSS.md](docs/RSS.md#fixed-peer-udp-clients) for the shared machinery,
+protocol-specific query, ownership, and evidence.
+
+### Opt-in multi-queue UDP servers
+
+Inside each `XdpApp` callback, opt in with a fixed, nonzero service port:
+
+```rust
+let mut socket = UdpSocket::bind_server(&worker.reactor, 9000, UdpOptions::default())?;
+```
+
+Bind the same service port on every receiving worker. Preconfigure stable
+UDP flow steering and all network ARP to queue zero before clients start;
+neither this API nor `XdpApp` configures the NIC or installs flow rules.
+Process each flow and reply from the socket/worker that received the request.
+`send_to` retains DPDK-style datagram semantics: the reply-ownership contract
+is documented, not enforced with a reply token. Arbitrary outbound destinations
+are not receive-placement safe; this opt-in does not enable general UDP clients.
+TCP RSS query success is not evidence of UDP placement. RSS-aware fixed-peer
+clients use the separate `connect`/`udp_rss` path above.
+
+Sockets, buffers, smoltcp state, and futures remain worker-local. Duplicate
+UDP binds on one worker fail, while distinct workers can share the service port;
+TCP can use the same numeric port independently. Existing ARP fan-out, gateway
+routes, reactor limits, and group cleanup are reused without packet forwarding
+or shared UDP state. RX inbox saturation drops datagrams without stopping other
+workers; missing datagrams are not retransmitted by UDP.
+
+Two-queue native-XDP/copy-mode veth tests verify four concurrent Linux flows,
+two per worker, each exchanging more than 1 MiB with exact boundaries and
+payloads. Routed peers use the gateway MAC while retaining the remote IP.
+Pressure tests hold one worker's one-slot UDP receive inbox while both reactors
+continue: two excess datagrams are lost, the other worker completes 1 MiB, and
+the held worker then drains and resumes delivery. These tests establish explicit
+virtual steering, not physical-NIC UDP RSS or production performance.
 
 ### Gateway routing
 
@@ -129,8 +268,9 @@ opening. Without a gateway, the existing directly connected behavior is unchange
 Every worker gets the same smoltcp default route and retains its own neighbor
 cache. Off-subnet packets keep the remote IP destination but use the gateway's
 Ethernet address, learned through normal ARP and queue-zero sharing. RSS still
-hashes the remote TCP/IP tuple, not the gateway IP. Multi-queue clients still
-require a verified RSS policy; configuring a route does not establish placement.
+hashes the remote TCP/IP tuple, not the gateway IP. Multi-queue TCP clients still
+require a verified RSS policy; configuring a route does not establish placement
+for TCP or UDP.
 Only userspace routing changes: no Linux routes, forwarding settings, or NIC
 configuration are modified. The peer network needs a return route to the service
 subnet. Low-level callers can configure `Interface::routes_mut()` before creating
@@ -283,6 +423,7 @@ target/debug/xtask run 'test(raw::)'
 target/debug/xtask run 'test(multi_queue::)'
 target/debug/xtask run 'test(arp::)'
 target/debug/xtask run 'test(async_tcp::)'
+target/debug/xtask run 'test(udp::)'
 target/debug/xtask run 'test(cancelled) or test(reset)'
 ```
 
@@ -321,7 +462,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 40 cases are defined in
+All 50 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -335,6 +476,46 @@ The server IP is never assigned to the kernel. Server code runs on a dedicated
 Rust thread inside its namespace, not as an external diagnostic process.
 The test thread enters the client namespace and restores its original
 namespace on cleanup.
+
+### UDP: 10 cases
+
+- Independent Linux/XDP request/echo exchanges preserve empty, odd-sized, and
+  maximum-size datagrams, source/local-destination metadata, and more than
+  1 MiB of exact payload. TCP and UDP bind the same numeric port.
+- An ephemeral-port XDP client exchanges the same datagrams with an off-subnet
+  Linux peer through the optional gateway; capture proves gateway ARP,
+  Ethernet next-hop delivery, remote IP retention, and UDP lengths/checksums.
+- Both multi-queue workers reject ordinary UDP binds without allocating sockets
+  or preventing existing TCP listeners.
+- Explicit servers on both workers bind one shared UDP/TCP numeric service port.
+  Four simultaneous Linux flows, two per worker, each echo more than 1 MiB;
+  source-port ownership, per-flow order/boundaries, distinct owning threads,
+  timers, exact TC counters, and queue-zero ARP sharing are checked.
+- The same four-flow service works for off-subnet peers behind the isolated
+  gateway, with wire checks for gateway ARP and routed IP/MAC destinations.
+- A held one-slot receive inbox drops two excess datagrams while its reactor
+  advances and queue one echoes 1 MiB. After draining the first retained packet,
+  queue zero receives/echoes a new packet and both workers shut down normally.
+- A connected single-queue client works without an RSS policy and exchanges
+  more than 1 MiB with an independent Linux peer.
+- Eight connected RSS-aware clients, four per worker, each exchange more than
+  1 MiB in on-link and routed cases. Independent reverse-tuple rules and exact
+  per-port counters match Linux-observed ports to their workers; service-port
+  exclusions, bounded allocation, timers, ARP sharing, and teardown are checked.
+  The routed UDP fixture explicitly distinguishes remote and gateway hashing.
+- A UDP-specific Linux RSS query rejects unreported veth settings without
+  attaching XDP.
+
+All cases use the application runner's bounded socket, frame, descriptor, and
+device cleanup checks. TCP and UDP share one protocol-aware test steering helper.
+
+Unprivileged UDP tests additionally cover TX backpressure and wraparound-padding
+reclamation wakeups without idle spinning, cancellation,
+truncation, RX overflow/recovery, MTU/capacity errors, exclusive binding,
+allocation rollback, socket limits, port release, and failure/shutdown wakeups.
+Connected tests also cover exact peer IP/port filtering before truncation,
+bounded-filter continuation, peer-restricted sends, destination-aware source
+selection, cross-worker exclusive UDP reservations, and TCP/UDP policy isolation.
 
 ### General application runner: 13 cases
 
