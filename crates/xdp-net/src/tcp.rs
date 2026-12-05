@@ -522,7 +522,9 @@ mod tests {
                 .sockets
                 .iter()
                 .find_map(|(_, socket)| {
-                    let smoltcp::socket::Socket::Tcp(socket) = socket;
+                    let smoltcp::socket::Socket::Tcp(socket) = socket else {
+                        return None;
+                    };
                     socket.local_endpoint().map(|endpoint| endpoint.port)
                 })
                 .unwrap();
@@ -599,7 +601,9 @@ mod tests {
                 .sockets
                 .iter()
                 .find_map(|(_, socket)| {
-                    let smoltcp::socket::Socket::Tcp(socket) = socket;
+                    let smoltcp::socket::Socket::Tcp(socket) = socket else {
+                        return None;
+                    };
                     socket.local_endpoint()
                 })
                 .unwrap();
@@ -893,7 +897,9 @@ mod tests {
         }
         let shared = network.reactor.shared.borrow();
         assert!(shared.sockets.iter().all(|(_, socket)| {
-            let smoltcp::socket::Socket::Tcp(socket) = socket;
+            let smoltcp::socket::Socket::Tcp(socket) = socket else {
+                return false;
+            };
             socket.state() == State::Closed
         }));
         drop(shared);

@@ -215,6 +215,8 @@ pub struct Stats {
     pub arp_requests_by_target: HashMap<Ipv4Addr, u64>,
     pub tcp_packets: u64,
     pub tcp_destinations: HashSet<(Ipv4Addr, [u8; 6])>,
+    pub udp_packets: u64,
+    pub udp_destinations: HashSet<(Ipv4Addr, [u8; 6])>,
     pub zero_windows: u64,
     pub repeated: HashMap<u16, u64>,
     seen: HashSet<(u16, u32, usize)>,
@@ -251,6 +253,34 @@ impl Stats {
             "invalid IPv4 lengths"
         );
         ensure!(checksum(&packet[..header]) == 0, "invalid IPv4 checksum");
+        if packet[9] == 17 {
+            ensure!(
+                u16::from_be_bytes(packet[6..8].try_into()?) & 0x3fff == 0,
+                "unexpected fragmented UDP"
+            );
+            let udp = &packet[header..length];
+            ensure!(udp.len() >= 8, "truncated UDP");
+            ensure!(
+                usize::from(u16::from_be_bytes(udp[4..6].try_into()?)) == udp.len(),
+                "invalid UDP length"
+            );
+            ensure!(udp[6..8] != [0, 0], "missing UDP checksum");
+            let mut pseudo = Vec::with_capacity(12 + udp.len());
+            pseudo.extend_from_slice(&packet[12..20]);
+            pseudo.extend_from_slice(&[0, 17]);
+            pseudo.extend_from_slice(&u16::try_from(udp.len())?.to_be_bytes());
+            pseudo.extend_from_slice(udp);
+            ensure!(
+                checksum(&pseudo) == 0,
+                "invalid UDP checksum; check veth offloads"
+            );
+            self.udp_packets += 1;
+            self.udp_destinations.insert((
+                Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20])?),
+                frame[..6].try_into()?,
+            ));
+            return Ok(());
+        }
         if packet[9] != 6 {
             return Ok(());
         }

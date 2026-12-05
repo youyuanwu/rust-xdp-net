@@ -1,6 +1,6 @@
 # rust-xdp-net
 
-Linux AF_XDP packet I/O and thread-local async TCP using
+Linux AF_XDP packet I/O and thread-local async TCP/UDP using
 [xsk-rs](https://github.com/DouglasGray/xsk-rs), libxdp, and smoltcp.
 Tokio LocalSet and hyper HTTP/1.1 interoperability are verified.
 Two-queue raw delivery and worker-local passive TCP are verified, including
@@ -16,8 +16,8 @@ ownership.
 
 | Crate | Purpose |
 | --- | --- |
-| `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP, optional Tokio application runner |
-| `xdp-net-test` | Test-support library plus raw, TCP, and HTTP/1.1 integration tests |
+| `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP/UDP, optional Tokio application runner |
+| `xdp-net-test` | Test-support library plus raw, TCP, UDP, and HTTP/1.1 integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
 Integration tests run Rust code in-process with typed readiness/shutdown
@@ -83,8 +83,9 @@ app.run(|worker| async move {
 ```
 
 `WorkerContext` exposes `queue_id`, a local `reactor` handle for the existing
-`TcpListener::bind`/`TcpStream::connect` APIs, and a shared `shutdown` handle.
-The factory is `Send + Sync`, but its future and TCP sockets need not be `Send`.
+`TcpListener::bind`/`TcpStream::connect` and single-queue `UdpSocket::bind` APIs,
+and a shared `shutdown` handle.
+The factory is `Send + Sync`, but its future and TCP/UDP sockets need not be `Send`.
 `spawn_local` is available. The runner is not tied to an echo protocol, one
 listener, or a framework.
 
@@ -110,7 +111,54 @@ After shutdown, a five-second join deadline aborts rather than detaching a
 stuck worker, including one blocked by application code. Normal device release
 waits for all reactors to stop. Single-queue clients work; multi-queue active
 connects require an opt-in RSS placement policy and otherwise return `Unsupported`.
-The core device/reactor/TCP APIs remain usable without Tokio.
+The core device/reactor/TCP/UDP APIs remain usable without Tokio.
+
+### Single-queue UDP
+
+[UdpSocket](crates/xdp-net/src/udp.rs) wraps a worker-local smoltcp socket,
+matching native DPDK's datagram operations without its thread-safe bridge:
+
+```rust
+use xdp_net::udp::{MAX_DATAGRAM_SIZE, UdpOptions, UdpSocket};
+
+let mut socket = UdpSocket::bind(&worker.reactor, 9000, UdpOptions::default())?;
+let mut buffer = [0; MAX_DATAGRAM_SIZE];
+let (length, metadata) = socket.recv_from(&mut buffer).await?;
+let smoltcp::wire::IpAddress::Ipv4(source) = metadata.endpoint.addr;
+socket.send_to(
+    &buffer[..length],
+    std::net::SocketAddrV4::new(source, metadata.endpoint.port),
+).await?;
+```
+
+Bind uses the reactor's first IPv4 address; port `0` allocates an ephemeral UDP
+port. Duplicate UDP binds are rejected within a reactor, while TCP may use the
+same numeric port. Both protocols share the 128-socket limit. `UdpOptions`
+separately bounds RX/TX metadata slots (1..=1024) and payload bytes
+(1..=1048576 per direction); defaults are 16 packets and 23552 bytes each.
+
+`send_to` enqueues a whole datagram locally, not a delivery acknowledgment.
+Empty datagrams are valid. Sends larger than 1472 bytes (untagged 1500-byte
+IPv4 MTU) or total TX capacity fail immediately. Async sends wait on temporary
+TX pressure; `try_send_to` returns `WouldBlock`. `recv_from` returns sender and
+local-destination metadata; a short application buffer consumes the datagram
+and returns `InvalidData`, never a successful partial receive. A zero-length
+receive is an empty datagram, not EOF. `try_recv_from` and poll variants are
+also available. Cancelled pending operations enqueue/consume nothing.
+
+Operations require exclusive mutable access; sockets remain `!Send`/`!Sync`.
+The existing reactor, dynamic ARP, and optional gateway handle packet delivery.
+Use application receive deadlines: UDP does not retry lost datagrams or
+provide TCP-style connection failures. RX overflow loses datagrams without
+failing the reactor; current AF_XDP statistics are not per-socket overflow counts.
+Reactor failure/shutdown wakes pending operations with `BrokenPipe`.
+`close`/drop immediately discard queued datagrams and release the port, with no
+TIME_WAIT hold. There is no flush or graceful delivery guarantee, matching the
+native DPDK API; finish application-level exchanges before dropping the socket.
+
+ARP-sharing multi-queue reactors reject UDP before allocation, even with TCP
+RSS configured. UDP RSS/flow ownership, fragmentation, multicast/broadcast
+sends, connected mode, cross-thread bridges, and QUIC remain separate work.
 
 ### Gateway routing
 
@@ -283,6 +331,7 @@ target/debug/xtask run 'test(raw::)'
 target/debug/xtask run 'test(multi_queue::)'
 target/debug/xtask run 'test(arp::)'
 target/debug/xtask run 'test(async_tcp::)'
+target/debug/xtask run 'test(udp::)'
 target/debug/xtask run 'test(cancelled) or test(reset)'
 ```
 
@@ -321,7 +370,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 40 cases are defined in
+All 43 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -335,6 +384,23 @@ The server IP is never assigned to the kernel. Server code runs on a dedicated
 Rust thread inside its namespace, not as an external diagnostic process.
 The test thread enters the client namespace and restores its original
 namespace on cleanup.
+
+### Single-queue UDP: 3 cases
+
+- Independent Linux/XDP request/echo exchanges preserve empty, odd-sized, and
+  maximum-size datagrams, source/local-destination metadata, and more than
+  1 MiB of exact payload. TCP and UDP bind the same numeric port.
+- An ephemeral-port XDP client exchanges the same datagrams with an off-subnet
+  Linux peer through the optional gateway; capture proves gateway ARP,
+  Ethernet next-hop delivery, remote IP retention, and UDP lengths/checksums.
+- Both multi-queue workers reject UDP without allocating sockets or preventing
+  existing TCP listeners. All cases use the application runner's bounded socket,
+  frame, descriptor, and device cleanup checks.
+
+Unprivileged UDP tests additionally cover TX backpressure and wraparound-padding
+reclamation wakeups without idle spinning, cancellation,
+truncation, RX overflow/recovery, MTU/capacity errors, exclusive binding,
+allocation rollback, socket limits, port release, and failure/shutdown wakeups.
 
 ### General application runner: 13 cases
 

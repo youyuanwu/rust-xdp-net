@@ -5,3 +5,4 @@ mod harness;
 mod http;
 mod multi_queue;
 mod raw;
+mod udp;

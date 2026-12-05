@@ -74,7 +74,7 @@ impl ShutdownHandle {
 
 /// Construct application sockets/futures inside this queue's owning thread.
 ///
-/// This context and TCP handles remain thread-local. `spawn_local` is available;
+/// This context and TCP/UDP handles remain thread-local. `spawn_local` is available;
 /// await application tasks before returning if they must complete. Tasks still
 /// running at group shutdown are cancelled with their worker's LocalSet.
 pub struct WorkerContext {
