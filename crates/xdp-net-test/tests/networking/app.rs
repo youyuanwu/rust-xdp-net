@@ -21,6 +21,7 @@ use xdp_net::{
     WorkerContext, XdpApp, XdpMode,
     runtime::ReactorStats,
     tcp::{RssConfig, TcpListener, TcpOptions, TcpStream},
+    udp::{UdpOptions, UdpSocket},
 };
 use xdp_net_test::{
     CLIENT, MIB, Network, ROUTED_PEER, SERVER,
@@ -815,6 +816,48 @@ fn shutdown_cancels_pending_callbacks_and_local_tasks() -> Result<()> {
         ensure!(
             multi_queue::tcp_program_id(network)?.is_none(),
             "shutdown left XDP attached"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn shutdown_waits_for_socket_completion_past_previous_deadlines() -> Result<()> {
+    topology(false, |network| {
+        let (ready, received) = mpsc::sync_channel(1);
+        let (completed, completion) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        network.with_app(
+            XdpApp::new("server0", ADDRESS),
+            move |worker| {
+                let ready = ready.clone();
+                let completed = completed.clone();
+                async move {
+                    let socket = UdpSocket::bind(&worker.reactor, 9000, UdpOptions::default())?;
+                    tokio::task::spawn_local(async move {
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                        drop(socket);
+                        completed
+                            .try_send(())
+                            .expect("shutdown completion controller remains connected");
+                    });
+                    ready.try_send(())?;
+                    Ok(())
+                }
+            },
+            |_| {
+                received.recv_timeout(Duration::from_secs(3))?;
+                completion.recv_timeout(Duration::from_secs(10))?;
+                Ok(())
+            },
+        )?;
+        ensure!(
+            started.elapsed() >= Duration::from_secs(6),
+            "runner did not wait for delayed socket completion"
+        );
+        ensure!(
+            multi_queue::tcp_program_id(network)?.is_none(),
+            "completed shutdown left XDP attached"
         );
         Ok(())
     })

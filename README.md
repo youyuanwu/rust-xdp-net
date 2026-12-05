@@ -96,7 +96,7 @@ listener, or a framework.
 fails. A completed callback leaves its reactor alive until group shutdown,
 including queue zero's ARP owner. All stacks are prepared before callbacks
 start; readiness of application listeners is up to the application. Normal
-callback completion allows up to three seconds for sockets to close; await
+callback completion waits for sockets to close without a timeout; await
 application tasks before returning. External `shutdown.request()` cancels
 unfinished callbacks, aborts sockets, and cancels remaining local tasks.
 `shutdown.cancelled().await` observes requests, including earlier requests,
@@ -110,9 +110,13 @@ RSS/TC rules. It configures no gateway unless explicitly requested.
 It inherits the calling thread's network namespace;
 MAC lookup uses the kernel namespace, not a possibly unrelated sysfs mount.
 A five-second startup acknowledgment deadline bounds readiness waits.
-After shutdown, a five-second join deadline aborts rather than detaching a
-stuck worker, including one blocked by application code. Normal device release
-waits for all reactors to stop. Single-queue TCP/UDP clients work; multi-queue
+Shutdown has no socket-close, TX-drain, or join deadline and no process-abort
+watchdog. Normal device release waits for all reactors to stop; stalled TX or
+application code can make the blocking runner wait indefinitely. Dropping or
+aborting a task/`spawn_blocking` handle around `run` cannot cancel its OS threads.
+For caller-controlled cancellation, use the lower-level `Reactor::run()` future:
+drop that future directly or abort its spawned task; dropping a Tokio JoinHandle
+only detaches it. Single-queue TCP/UDP clients work; multi-queue
 TCP active connects require an opt-in RSS placement policy and otherwise return
 `Unsupported`. Ordinary multi-queue UDP binds remain unsupported; fixed-peer
 clients require their own UDP RSS policy.
@@ -462,7 +466,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 50 cases are defined in
+All 55 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -517,7 +521,7 @@ Connected tests also cover exact peer IP/port filtering before truncation,
 bounded-filter continuation, peer-restricted sends, destination-aware source
 selection, cross-worker exclusive UDP reservations, and TCP/UDP policy isolation.
 
-### General application runner: 13 cases
+### General application runner: 14 cases
 
 - Server callbacks with a completed queue-zero application while its reactor
   still serves ARP needed by queue one's exact 1 MiB echo.
@@ -538,6 +542,8 @@ selection, cross-worker exclusive UDP reservations, and TCP/UDP policy isolation
   rules. Source ports are distinct and actual rule counters prove both queues.
 - A read-only RSS query rejects unreported veth settings without attaching XDP.
 - Explicit shutdown cancels pending callbacks and unjoined local tasks.
+- Normal completion waits for a local task to release its UDP socket after six
+  seconds, beyond the former close/join deadlines, then verifies complete cleanup.
 - Startup rollback prevents every callback if the first or a later queue cannot bind.
 - Errors and panics in either callback stop all workers and retain the queue/cause.
 - A Linux-peer controller panic after traffic on both queues still stops and
@@ -603,7 +609,7 @@ Only the reactor-pause case retains a low-level TCP fixture, with one connection
 per queue and acknowledged pause/resume/snapshots. Ordinary workloads and
 startup/error/panic cases no longer use a second general TCP worker runner.
 
-### Multi-queue ARP: 2 cases
+### Multi-queue ARP: 6 cases
 
 The [ARP-focused cases](crates/xdp-net-test/tests/networking/arp.rs) verify:
 
@@ -614,6 +620,11 @@ The [ARP-focused cases](crates/xdp-net-test/tests/networking/arp.rs) verify:
   peer, so recovery depends on a fresh wire request rather than a queued reply.
 - The queue-zero ARP ingress contract is explicit: a real ARP request steered
   to queue one fails `XdpApp` with the cause preserved through cleanup.
+- Four TCP/UDP cases drop either actual ARP ring endpoint while both workers
+  retain established flows after exact echoes. Pending receive I/O on the
+  detecting worker wakes with `BrokenPipe` and the queue-specific cause. Both
+  callbacks stop, sockets and queued TX are reclaimed, frame/descriptor checks
+  pass, and no XDP attachment remains within a three-second fault deadline.
 
 Unprivileged tests cover queue-zero membership, ordered multi-consumer delivery,
 counted ARP overflow/recovery, fatal disconnection, unexpected-queue ARP, and normal-stack
@@ -633,8 +644,9 @@ multi-queue TCP tests now exercise the public optional `XdpApp` runner.
 Multi-queue active opens use opt-in RSS-aware port selection, verified against
 explicit deterministic veth reply rules. Without a placement policy,
 ARP-sharing reactors still reject `connect`.
-Neighbor expiry and transient ARP overflow recovery are verified. Fatal
-disconnection/active-open failure under traffic and physical RSS remain.
+Neighbor expiry, transient ARP overflow recovery, and fatal disconnection with
+live TCP/UDP flows are verified. Active-open failure under traffic, readiness/map
+publication ownership, and physical RSS remain.
 
 ### Async TCP: 15 cases
 
