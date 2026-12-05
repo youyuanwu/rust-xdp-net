@@ -293,7 +293,15 @@ pub fn serve_linux(listener: TcpListener, defer_echo: bool) -> Result<()> {
     echo_linux_stream(peer, defer_echo)
 }
 
-pub fn echo_linux_stream(mut peer: TcpStream, defer_echo: bool) -> Result<()> {
+pub fn echo_linux_stream(peer: TcpStream, defer_echo: bool) -> Result<()> {
+    echo_linux_stream_bytes(peer, defer_echo, MIB)
+}
+
+pub fn echo_linux_stream_bytes(
+    mut peer: TcpStream,
+    defer_echo: bool,
+    expected: usize,
+) -> Result<()> {
     peer.set_nonblocking(false)?;
     peer.set_read_timeout(Some(Duration::from_secs(8)))?;
     peer.set_write_timeout(Some(Duration::from_secs(8)))?;
@@ -305,7 +313,10 @@ pub fn echo_linux_stream(mut peer: TcpStream, defer_echo: bool) -> Result<()> {
         if length == 0 {
             break;
         }
-        ensure!(offset + length <= MIB, "active client sent excess data");
+        ensure!(
+            offset + length <= expected,
+            "active client sent excess data"
+        );
         for (index, byte) in buffer[..length].iter().enumerate() {
             ensure!(
                 *byte == ((offset + index) as u8).wrapping_mul(31) ^ 0xa5,
@@ -320,7 +331,10 @@ pub fn echo_linux_stream(mut peer: TcpStream, defer_echo: bool) -> Result<()> {
             peer.write_all(&buffer[..length])?;
         }
     }
-    ensure!(offset == MIB, "active client sent {offset}/{MIB} bytes");
+    ensure!(
+        offset == expected,
+        "active client sent {offset}/{expected} bytes"
+    );
     if defer_echo {
         peer.write_all(&pending)?;
     }

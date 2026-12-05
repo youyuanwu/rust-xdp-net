@@ -266,6 +266,12 @@ The `networking` target requires the explicit `integration` Cargo feature,
 which archive creation enables. Ordinary `cargo test` runs only unprivileged
 tests; the privileged cases have no `#[ignore]` markers.
 
+The integration feature also enables `xdp-net/test-util` for
+`ReactorHandle::advance_stack_time`. This advances only the owning reactor's
+smoltcp timestamps, including TCP timers; it does not flush neighbor caches or
+change system time. Cleanup deadlines and port reuse holds still use real
+monotonic time. Do not enable this test utility in deployed applications.
+
 Filter and list cases using nextest filtersets:
 
 ```sh
@@ -311,7 +317,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 37 cases are defined in
+All 39 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -326,7 +332,7 @@ Rust thread inside its namespace, not as an external diagnostic process.
 The test thread enters the client namespace and restores its original
 namespace on cleanup.
 
-### General application runner: 11 cases
+### General application runner: 13 cases
 
 - Server callbacks with a completed queue-zero application while its reactor
   still serves ARP needed by queue one's exact 1 MiB echo.
@@ -337,6 +343,11 @@ namespace on cleanup.
   1 MiB per worker, in single-queue and two-worker RSS configurations. Capture
   proves gateway ARP and Ethernet delivery while retaining the remote IP;
   independent reply rules/counters prove both workers receive routed traffic.
+- On-link and gateway neighbor expiry/re-resolution use the same persistent
+  connection on each worker: initial and cached 1 MiB exchanges, then a
+  61-second stack-clock advance and another exact 1 MiB exchange. Workers expire
+  separately, with ARP fan-out drained before the next advance. Capture proves
+  fresh requests and queue one relearns through queue zero without long sleeps.
 - Eight simultaneous RSS-selected clients, four per worker, each exchange an
   exact 1 MiB with Linux through independently calculated, preinstalled TC reply
   rules. Source ports are distinct and actual rule counters prove both queues.

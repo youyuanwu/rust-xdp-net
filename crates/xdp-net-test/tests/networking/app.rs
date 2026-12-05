@@ -16,12 +16,14 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use smoltcp::wire::Ipv4Cidr;
+use tokio::sync::watch;
 use xdp_net::{
-    XdpApp, XdpMode,
+    WorkerContext, XdpApp, XdpMode,
+    runtime::ReactorStats,
     tcp::{RssConfig, TcpListener, TcpOptions, TcpStream},
 };
 use xdp_net_test::{
-    CLIENT, MIB, ROUTED_PEER, SERVER,
+    CLIENT, MIB, Network, ROUTED_PEER, SERVER,
     multi_queue::{self, TcpSteering},
     multi_queue_tcp_topology, peer, routed_tcp_topology, topology,
 };
@@ -323,6 +325,317 @@ fn routed_clients(queues: u32) -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NeighborPhase {
+    Idle,
+    Warm(u8),
+    Synchronize(u64),
+    Expire(u32),
+    Stop,
+}
+
+type NeighborEvent = (u32, NeighborPhase, ReactorStats);
+
+async fn neighbor_worker(
+    worker: WorkerContext,
+    remote: Ipv4Addr,
+    mut phases: watch::Receiver<NeighborPhase>,
+    reports: mpsc::SyncSender<NeighborEvent>,
+) -> Result<()> {
+    let mut stream = TcpStream::connect(
+        &worker.reactor,
+        SocketAddrV4::new(remote, 8001),
+        TcpOptions {
+            timeout: None,
+            ..TcpOptions::default()
+        },
+    )
+    .await?;
+    stream.write_all(&worker.queue_id.to_be_bytes()).await?;
+    stream.flush().await?;
+    let (mut reader, mut writer) = stream.split();
+    let payload: Vec<_> = (0..MIB)
+        .map(|offset| (offset as u8).wrapping_mul(31) ^ 0xa5)
+        .collect();
+    let mut echo = vec![0; MIB];
+    let mut transferred = 0;
+    loop {
+        phases
+            .changed()
+            .await
+            .context("neighbor phase controller disconnected")?;
+        let phase = *phases.borrow_and_update();
+        let transfer = match phase {
+            NeighborPhase::Warm(_) => true,
+            NeighborPhase::Expire(owner) if owner == worker.queue_id => {
+                worker.reactor.advance_stack_time(Duration::from_secs(61))?;
+                true
+            }
+            NeighborPhase::Expire(_) => continue,
+            NeighborPhase::Synchronize(expected) => {
+                if worker.queue_id == 1 {
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        while worker.reactor.statistics().arp.received < expected {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .context("queue one did not drain the gateway ARP replies")?;
+                }
+                false
+            }
+            NeighborPhase::Stop => break,
+            NeighborPhase::Idle => bail!("unexpected idle neighbor phase"),
+        };
+        if transfer {
+            let send = async {
+                writer.write_all(&payload).await?;
+                writer.flush().await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            let receive = async {
+                reader.read_exact(&mut echo).await?;
+                ensure!(
+                    echo == payload,
+                    "neighbor phase {phase:?} corrupted the echo"
+                );
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::try_join!(send, receive)?;
+            transferred += MIB;
+        }
+        reports.try_send((worker.queue_id, phase, worker.reactor.statistics()))?;
+    }
+    ensure!(
+        transferred == 3 * MIB,
+        "incomplete neighbor phase transfers"
+    );
+    writer.close().await?;
+    let mut extra = [0];
+    ensure!(
+        reader.read(&mut extra).await? == 0,
+        "excess neighbor echo data"
+    );
+    Ok(())
+}
+
+fn neighbor_phase(
+    phases: &watch::Sender<NeighborPhase>,
+    reports: &mpsc::Receiver<NeighborEvent>,
+    phase: NeighborPhase,
+    owners: &[u32],
+) -> Result<[Option<ReactorStats>; 2]> {
+    phases.send(phase)?;
+    let mut observed = [None; 2];
+    for _ in owners {
+        let (queue, reported, statistics) = reports.recv_timeout(Duration::from_secs(5))?;
+        ensure!(
+            owners.contains(&queue) && reported == phase,
+            "unexpected neighbor report from queue {queue}: {reported:?}, expected {phase:?}"
+        );
+        let index = usize::try_from(queue)?;
+        ensure!(
+            index < observed.len() && observed[index].is_none(),
+            "invalid or duplicate neighbor report from queue {queue}"
+        );
+        ensure!(
+            statistics.arp.overflow == 0
+                && statistics.arp.disconnected == 0
+                && statistics.arp.unexpected_queue == 0,
+            "neighbor phase {phase:?} failed ARP sharing: {:?}",
+            statistics.arp
+        );
+        observed[index] = Some(statistics);
+    }
+    Ok(observed)
+}
+
+fn synchronize_neighbors(
+    phases: &watch::Sender<NeighborPhase>,
+    reports: &mpsc::Receiver<NeighborEvent>,
+    mut expected: u64,
+) -> Result<[ReactorStats; 2]> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let observed = neighbor_phase(
+            phases,
+            reports,
+            NeighborPhase::Synchronize(expected),
+            &[0, 1],
+        )?;
+        let zero = observed[0].context("missing queue zero neighbor snapshot")?;
+        let one = observed[1].context("missing queue one neighbor snapshot")?;
+        if zero.arp.forwarded == one.arp.received {
+            return Ok([zero, one]);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "ARP fan-out synchronization deadline"
+        );
+        expected = zero.arp.forwarded.max(one.arp.received);
+    }
+}
+
+#[test]
+fn neighbor_expiry_re_resolves_on_link_peer_on_each_worker() -> Result<()> {
+    multi_queue_tcp_topology(|network| neighbor_expiry(network, CLIENT))
+}
+
+#[test]
+fn gateway_neighbor_expiry_re_resolves_on_each_worker() -> Result<()> {
+    routed_tcp_topology(2, |network| neighbor_expiry(network, ROUTED_PEER))
+}
+
+fn neighbor_expiry(network: &Network, remote: Ipv4Addr) -> Result<()> {
+    let flows: Vec<_> = (49152..49184)
+        .map(|port| (port, reference_reply_queue(remote, port) as usize))
+        .collect();
+    let steering = TcpSteering::for_active_opens_from(remote, 8001, &flows)?;
+    let mut app = XdpApp::new("server0", ADDRESS)
+        .queues([0, 1])
+        .mode(XdpMode::Native)
+        .rss(RssConfig::from_verified_parameters(
+            RSS_KEY.to_vec(),
+            RSS_TABLE.to_vec(),
+        )?);
+    if remote == ROUTED_PEER {
+        app = app.gateway(CLIENT);
+    }
+    let (phases, phase) = watch::channel(NeighborPhase::Idle);
+    let (reports, received) = mpsc::sync_channel(2);
+    let exercise = move || -> Result<()> {
+        let listener = LinuxListener::bind((remote, 8001))?;
+        listener.set_nonblocking(true)?;
+        network.with_app(
+            app,
+            move |worker| neighbor_worker(worker, remote, phase.clone(), reports.clone()),
+            |shutdown| {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let mut clients = Vec::new();
+                let mut owners = BTreeSet::new();
+                while clients.len() < 2 {
+                    match listener.accept() {
+                        Ok((mut stream, address)) => {
+                            stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+                            let mut header = [0; 4];
+                            stream.read_exact(&mut header)?;
+                            let owner = u32::from_be_bytes(header);
+                            ensure!(
+                                address.ip() == SERVER
+                                    && stream.local_addr()?.ip() == remote
+                                    && owner < 2
+                                    && owners.insert(owner)
+                                    && owner == reference_reply_queue(remote, address.port()),
+                                "incorrect neighbor flow endpoints or owner"
+                            );
+                            clients.push(stream);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            ensure!(Instant::now() < deadline, "neighbor client accept deadline");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                thread::scope(|scope| {
+                    let tasks: Vec<_> = clients
+                        .into_iter()
+                        .map(|stream| {
+                            scope.spawn(|| peer::echo_linux_stream_bytes(stream, false, 3 * MIB))
+                        })
+                        .collect();
+                    let result = (|| -> Result<()> {
+                        let learned =
+                            neighbor_phase(&phases, &received, NeighborPhase::Warm(0), &[0, 1])?;
+                        let mut snapshots = synchronize_neighbors(
+                            &phases,
+                            &received,
+                            learned[0].context("missing initial queue zero report")?.arp.forwarded,
+                        )?;
+                        ensure!(
+                            snapshots[0].arp.forwarded > 0 && snapshots[1].arp.received > 0,
+                            "both workers must learn the initial neighbor"
+                        );
+                        let requests = |stats: &xdp_net_test::capture::Stats| {
+                            stats.arp_requests_by_target.get(&CLIENT).copied().unwrap_or(0)
+                        };
+                        network.capture().wait(|stats| requests(stats) >= snapshots[0].arp.forwarded)?;
+                        let mut before = requests(&network.capture().stats()?);
+                        let warm =
+                            neighbor_phase(&phases, &received, NeighborPhase::Warm(1), &[0, 1])?;
+                        ensure!(
+                            warm[0].context("missing warm queue zero report")?.arp.forwarded
+                                == snapshots[0].arp.forwarded
+                                && warm[1].context("missing warm queue one report")?.arp.received
+                                    == snapshots[1].arp.received
+                                && requests(&network.capture().stats()?) == before,
+                            "cached traffic unexpectedly re-resolved the neighbor"
+                        );
+                        for owner in [0, 1] {
+                            let expired = neighbor_phase(
+                                &phases,
+                                &received,
+                                NeighborPhase::Expire(owner),
+                                &[owner],
+                            )?[usize::try_from(owner)?]
+                                .context("missing expired worker report")?;
+                            if owner == 0 {
+                                ensure!(
+                                    expired.arp.forwarded > snapshots[0].arp.forwarded,
+                                    "queue zero did not re-resolve its expired neighbor"
+                                );
+                            } else {
+                                ensure!(
+                                    expired.arp.received > snapshots[1].arp.received,
+                                    "queue one did not relearn its expired neighbor through queue zero"
+                                );
+                            }
+                            network.capture().wait(|stats| requests(stats) > before)?;
+                            before = requests(&network.capture().stats()?);
+                            snapshots = synchronize_neighbors(
+                                &phases,
+                                &received,
+                                expired.arp.forwarded.max(expired.arp.received),
+                            )?;
+                        }
+                        phases.send(NeighborPhase::Stop)?;
+                        Ok(())
+                    })();
+                    if result.is_err() {
+                        shutdown.request();
+                    }
+                    let echoes = tasks.into_iter().try_for_each(|task| {
+                        task.join()
+                            .map_err(|panic| anyhow::anyhow!("neighbor Linux peer panicked: {panic:?}"))?
+                    });
+                    result?;
+                    echoes
+                })
+            },
+        )
+    };
+    if remote == ROUTED_PEER {
+        network.run_in_peer(exercise)?;
+    } else {
+        exercise()?;
+    }
+    let packets = steering.packets()?;
+    for owner in [0, 1] {
+        ensure!(
+            flows
+                .iter()
+                .zip(&packets)
+                .any(|((_, queue), count)| *queue == owner && *count > 0),
+            "queue {owner} received no neighbor-test TCP traffic"
+        );
+    }
+    ensure!(
+        multi_queue::tcp_program_id(network)?.is_none(),
+        "neighbor expiry test left XDP attached"
+    );
+    Ok(())
 }
 
 #[test]
