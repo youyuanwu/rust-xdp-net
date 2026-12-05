@@ -6,10 +6,7 @@ use std::{
     future::Future,
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, SyncSender},
-    },
+    sync::mpsc::{self, SyncSender},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -32,6 +29,16 @@ use crate::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Debug, Default)]
+struct Lifecycle {
+    worker_count: usize,
+    started: bool,
+    shutdown_requested: bool,
+    finished_applications: usize,
+    stopped_workers: usize,
+    failed: bool,
+}
+
 /// Thread-safe, cloneable group shutdown request and notification.
 ///
 /// The runner installs no process signal handlers. Requesting shutdown cancels
@@ -39,24 +46,25 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// application-level graceful-drain protocol. This is not async-signal-safe.
 #[derive(Clone, Debug)]
 pub struct ShutdownHandle {
-    requested: watch::Sender<bool>,
+    state: watch::Sender<Lifecycle>,
 }
 
 impl Default for ShutdownHandle {
     fn default() -> Self {
         Self {
-            requested: watch::channel(false).0,
+            state: watch::channel(Lifecycle::default()).0,
         }
     }
 }
 
 impl ShutdownHandle {
     pub fn request(&self) {
-        self.requested.send_replace(true);
+        self.state
+            .send_modify(|state| state.shutdown_requested = true);
     }
 
     pub fn is_requested(&self) -> bool {
-        *self.requested.borrow()
+        self.state.borrow().shutdown_requested
     }
 
     /// Wait for a request, including one made before this future is polled.
@@ -65,11 +73,18 @@ impl ShutdownHandle {
     /// cancels unfinished callbacks. Finish protocol-specific draining before
     /// requesting group shutdown if it is required.
     pub async fn cancelled(&self) {
-        self.requested
+        self.state
             .subscribe()
-            .wait_for(|requested| *requested)
+            .wait_for(|state| state.shutdown_requested)
             .await
             .expect("this handle retains a sender");
+    }
+
+    fn fail(&self) {
+        self.state.send_modify(|state| {
+            state.failed = true;
+            state.shutdown_requested = true;
+        });
     }
 }
 
@@ -258,54 +273,44 @@ impl XdpApp {
         } else {
             vec![None]
         };
-        let group = Group {
-            shutdown: self.shutdown.clone(),
-            started: watch::channel(false).0,
-            completed: AtomicUsize::new(0),
-            drained: AtomicUsize::new(0),
-            failed: AtomicBool::new(false),
-            ports: PortRegistry::default(),
-            udp_ports: UdpPortRegistry::default(),
-        };
+        self.shutdown
+            .state
+            .send_modify(|state| state.worker_count = self.queues.len());
+        let ports = PortRegistries::default();
         thread::scope(|scope| {
             let mut workers = Vec::new();
             let startup = (|| -> Result<()> {
                 for (&queue, fanout) in self.queues.iter().zip(fanouts) {
                     let (ready, received) = mpsc::sync_channel(1);
-                    let (app, group, factory) = (&self, &group, &factory);
+                    let (app, ports, factory) = (&self, &ports, &factory);
                     let worker = thread::Builder::new()
                         .name(format!("xdp-{queue}"))
                         .spawn_scoped(scope, move || {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    worker(app, queue, mac, fanout, ready, group, factory)
+                                    worker(app, queue, mac, fanout, ready, ports, factory)
                                 }))
                                 .map_err(panic_error)
                                 .and_then(|result| result);
                             if result.is_err() {
-                                group.fail();
+                                app.shutdown.fail();
                             }
-                            group.drained.fetch_add(1, Ordering::SeqCst);
-                            // Retain ARP endpoints until every reactor has stopped.
-                            while group.drained.load(Ordering::SeqCst) < app.queues.len()
-                                && !group.failed.load(Ordering::SeqCst)
-                            {
-                                thread::sleep(Duration::from_millis(1));
-                            }
-                            result.map(drop)
+                            result
                         })?;
                     workers.push((queue, worker));
                     received
                         .recv_timeout(STARTUP_TIMEOUT)
                         .with_context(|| format!("queue {queue} did not become ready"))?;
                 }
-                group.started.send_replace(true);
+                self.shutdown
+                    .state
+                    .send_modify(|state| state.started = true);
                 Ok(())
             })();
             let mut errors = Vec::new();
             if let Err(error) = startup {
                 errors.push(format!("startup: {error:#}"));
-                group.fail();
+                self.shutdown.fail();
             }
             for (queue, worker) in workers {
                 if let Err(error) = worker.join().map_err(panic_error).and_then(|result| result) {
@@ -322,21 +327,10 @@ impl XdpApp {
     }
 }
 
-struct Group {
-    shutdown: ShutdownHandle,
-    started: watch::Sender<bool>,
-    completed: AtomicUsize,
-    drained: AtomicUsize,
-    failed: AtomicBool,
-    ports: PortRegistry,
-    udp_ports: UdpPortRegistry,
-}
-
-impl Group {
-    fn fail(&self) {
-        self.failed.store(true, Ordering::SeqCst);
-        self.shutdown.request();
-    }
+#[derive(Default)]
+struct PortRegistries {
+    tcp: PortRegistry,
+    udp: UdpPortRegistry,
 }
 
 fn interface_mac(interface: &str) -> Result<EthernetAddress> {
@@ -393,9 +387,9 @@ fn worker<F, Fut>(
     mac: EthernetAddress,
     fanout: Option<ArpFanout>,
     ready: SyncSender<()>,
-    group: &Group,
+    ports: &PortRegistries,
     factory: &F,
-) -> Result<XdpDevice>
+) -> Result<()>
 where
     F: Fn(WorkerContext) -> Fut,
     Fut: Future<Output = Result<()>>,
@@ -406,26 +400,26 @@ where
     let (mut device, handle, result) = {
         let local = LocalSet::new();
         runtime.block_on(local.run_until(async {
-            let reactor = prepare_reactor(app, queue, mac, fanout, group)?;
+            let reactor = prepare_reactor(app, queue, mac, fanout, ports)?;
             let handle = reactor.handle();
             let context = WorkerContext {
                 queue_id: queue,
                 reactor: handle.clone(),
-                shutdown: group.shutdown.clone(),
+                shutdown: app.shutdown.clone(),
             };
             ready.try_send(())?;
-            let application = run_application(context, group, app.queues.len(), factory);
+            let application = run_application(context, factory);
             let driving = async {
                 let (device, result) = reactor.run_retaining_device().await;
                 let result = result.and_then(|()| {
                     ensure!(
-                        group.shutdown.is_requested(),
+                        app.shutdown.is_requested(),
                         "reactor stopped before group shutdown"
                     );
                     Ok(())
                 });
                 if result.is_err() {
-                    group.fail();
+                    app.shutdown.fail();
                 }
                 (device, result)
             };
@@ -435,8 +429,24 @@ where
         }))?
     };
     let cleanup = runtime.block_on(drain_and_validate(&mut device, &handle, queue));
-    combine_worker_results(result, cleanup.context("worker cleanup"))?;
-    Ok(device)
+    let result = combine_worker_results(result, cleanup.context("worker cleanup"));
+    if result.is_err() {
+        app.shutdown.fail();
+    }
+    app.shutdown
+        .state
+        .send_modify(|state| state.stopped_workers += 1);
+    // Retain the device's ARP endpoint until every reactor has stopped.
+    runtime.block_on(async {
+        app.shutdown
+            .state
+            .subscribe()
+            .wait_for(|state| state.stopped_workers == state.worker_count || state.failed)
+            .await
+            .expect("runner retains a lifecycle sender");
+    });
+    drop(device);
+    result
 }
 
 fn prepare_reactor(
@@ -444,7 +454,7 @@ fn prepare_reactor(
     queue: u32,
     mac: EthernetAddress,
     fanout: Option<ArpFanout>,
-    group: &Group,
+    ports: &PortRegistries,
 ) -> Result<Reactor> {
     let mut device = XdpDevice::open_on_queue(&app.interface, queue, app.mode)?;
     if let Some(fanout) = fanout {
@@ -465,12 +475,8 @@ fn prepare_reactor(
             .add_default_ipv4_route(gateway)
             .context("configure IPv4 default gateway")?;
     }
-    let mut reactor = Reactor::new_with_port_registries(
-        device,
-        interface,
-        group.ports.clone(),
-        group.udp_ports.clone(),
-    );
+    let mut reactor =
+        Reactor::new_with_port_registries(device, interface, ports.tcp.clone(), ports.udp.clone());
     if let Some(rss) = &app.rss {
         reactor = reactor.with_rss(rss.clone())?;
     }
@@ -480,38 +486,41 @@ fn prepare_reactor(
     Ok(reactor)
 }
 
-async fn run_application<F, Fut>(
-    context: WorkerContext,
-    group: &Group,
-    worker_count: usize,
-    factory: &F,
-) -> Result<()>
+async fn run_application<F, Fut>(context: WorkerContext, factory: &F) -> Result<()>
 where
     F: Fn(WorkerContext) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     let handle = context.reactor.clone();
+    let shutdown = context.shutdown.clone();
     let work = async {
-        group
-            .started
+        shutdown
+            .state
             .subscribe()
-            .wait_for(|started| *started)
+            .wait_for(|state| state.started)
             .await
             .context("startup gate disconnected")?;
         factory(context).await?;
-        if group.completed.fetch_add(1, Ordering::SeqCst) + 1 == worker_count {
-            group.shutdown.request();
-        }
-        group.shutdown.cancelled().await;
+        shutdown.state.send_modify(|state| {
+            state.finished_applications += 1;
+            if state.finished_applications == state.worker_count {
+                state.shutdown_requested = true;
+            }
+        });
+        shutdown.cancelled().await;
         Ok::<(), anyhow::Error>(())
     };
     let result = async {
         tokio::select! {
             biased;
             result = work => result?,
-            () = group.shutdown.cancelled() => {}
+            () = shutdown.cancelled() => {}
         }
-        if group.completed.load(Ordering::SeqCst) == worker_count {
+        let all_finished = {
+            let state = shutdown.state.borrow();
+            state.finished_applications == state.worker_count
+        };
+        if all_finished {
             while handle.socket_count() != 0 {
                 crate::runtime::yield_now().await;
             }
@@ -520,7 +529,7 @@ where
     }
     .await;
     if result.is_err() {
-        group.fail();
+        shutdown.fail();
     }
     handle.shutdown();
     result
