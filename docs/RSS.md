@@ -181,6 +181,8 @@ The [application cases](../crates/xdp-net-test/tests/networking/app.rs) verify:
   exactly 1 MiB with Linux through 4 KiB userspace TCP buffers.
 - An independent bit-by-bit reference hash determines fixed TC reply rules,
   installed/read back before SYNs. The policy uses a non-round-robin table.
+  The fixture key makes adjacent candidate ports alternate queues, bounding
+  shared-cursor scanning within the installed rules for any worker interleaving.
 - Distinct source ports, correct tuple/worker ownership, and actual rule counters
   showing traffic on both queues.
 - Pending connects cancelled on each worker before SYN submission, followed by
