@@ -47,6 +47,22 @@ require Python or stdin/stdout control plumbing.
 
 The crate builds vendored libxdp/libbpf; system libxdp is not required.
 
+## Continuous integration
+
+[GitHub Actions CI](.github/workflows/ci.yml) runs on pull requests, pushes to
+`main`, and manual dispatch. It uses `ubuntu-latest`, the Rust/Cargo toolchain pinned
+in [rust-toolchain.toml](rust-toolchain.toml), and one Cargo build job to check
+formatting, strict Clippy, the core without Tokio,
+unprivileged tests, and API documentation. The Rust setup action automatically
+manages Cargo caching between runs.
+
+CI builds the nextest archive as the normal user, then uses the existing
+supervised runner for all isolated networking tests. Only dependency installation
+and network-test execution use sudo; Cargo never does. Tests use disposable
+namespaces/veths, including native-XDP/copy-mode multi-queue cases, not the runner
+uplink. Missing kernel capabilities fail explicitly rather than skipping tests.
+Physical-NIC RSS and zero-copy validation remain separate deployment gates.
+
 ## Application runner
 
 Enable the optional `xdp-net/tokio` feature for

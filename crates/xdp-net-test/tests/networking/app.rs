@@ -142,8 +142,8 @@ fn single_queue_client() -> Result<()> {
 fn rss_selected_clients_on_both_workers_follow_verified_reply_rules() -> Result<()> {
     multi_queue_tcp_topology(|network| {
         let key = [
-            0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3,
-            0x8f, 0xb0,
+            0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0, 0,
+            0x02,
         ];
         let table = [1, 0, 0, 1];
         // Independently derive TC placements with a bit-by-bit reference hash.
@@ -168,12 +168,12 @@ fn rss_selected_clients_on_both_workers_follow_verified_reply_rules() -> Result<
         let flows: Vec<_> = (49152..49184)
             .map(|port| (port, queue(port) as usize))
             .collect();
-        for owner in [0, 1] {
-            ensure!(
-                flows.iter().filter(|(_, queue)| *queue == owner).count() >= 8,
-                "insufficient fixture ports for queue {owner}"
-            );
-        }
+        // Ten allocations (including cancellations) scan at most two candidates
+        // each, regardless of worker interleaving, within these 32 fixed rules.
+        ensure!(
+            flows.windows(2).all(|pair| pair[0].1 != pair[1].1),
+            "fixture key must alternate queue eligibility on adjacent ports"
+        );
         let steering = TcpSteering::for_active_opens(8001, &flows)?;
         let listener = LinuxListener::bind((CLIENT, 8001))?;
         listener.set_nonblocking(true)?;
