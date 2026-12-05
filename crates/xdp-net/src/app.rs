@@ -11,7 +11,7 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -30,7 +30,7 @@ use crate::{
     udp::{PortRegistry as UdpPortRegistry, RssConfig as UdpRssConfig},
 };
 
-const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Thread-safe, cloneable group shutdown request and notification.
 ///
@@ -224,16 +224,20 @@ impl XdpApp {
     /// A successful callback does not stop its reactor until group shutdown, so
     /// queue zero can continue serving ARP. Errors/panics stop the entire group
     /// and are returned with queue context. When all callbacks finish normally,
-    /// their sockets get up to three seconds to close before TX is drained.
-    /// Explicit shutdown cancels unfinished callbacks and aborts sockets. Local
-    /// tasks are dropped and workers joined in either case.
+    /// the runner waits for their sockets to close before TX is drained.
+    /// Explicit shutdown cancels unfinished callbacks and aborts sockets. On
+    /// reactor failure, ready socket errors can be observed before cancellation.
+    /// Local tasks are dropped, queued TX reclaimed, and workers joined in either case.
+    /// Socket closing, TX recovery, and worker joining have no shutdown deadlines.
     ///
     /// Use a dedicated interface, never the host uplink. No gateway is configured
     /// unless explicitly supplied with [`Self::gateway`].
     /// Multi-queue active connects require opt-in verified RSS placement. A worker that cannot start
-    /// has a five-second readiness deadline. After shutdown is requested, a
-    /// five-second join deadline aborts the process rather than detaching a live
-    /// AF_XDP owner, including when user code blocks a worker indefinitely.
+    /// has a five-second readiness deadline. This blocking runner retains its
+    /// scoped worker threads until they stop; stalled TX or application code can
+    /// make it wait indefinitely. Dropping/aborting an async task or spawn_blocking
+    /// handle around this call cannot cancel its running OS threads. Use the
+    /// lower-level Reactor future when caller-controlled cancellation is required.
     pub fn run<F, Fut>(self, factory: F) -> Result<()>
     where
         F: Fn(WorkerContext) -> Fut + Send + Sync,
@@ -279,8 +283,7 @@ impl XdpApp {
                                 .map_err(panic_error)
                                 .and_then(|result| result);
                             if result.is_err() {
-                                group.failed.store(true, Ordering::SeqCst);
-                                group.shutdown.request();
+                                group.fail();
                             }
                             group.drained.fetch_add(1, Ordering::SeqCst);
                             // Retain ARP endpoints until every reactor has stopped.
@@ -293,7 +296,7 @@ impl XdpApp {
                         })?;
                     workers.push((queue, worker));
                     received
-                        .recv_timeout(WORKER_TIMEOUT)
+                        .recv_timeout(STARTUP_TIMEOUT)
                         .with_context(|| format!("queue {queue} did not become ready"))?;
                 }
                 group.started.send_replace(true);
@@ -302,21 +305,7 @@ impl XdpApp {
             let mut errors = Vec::new();
             if let Err(error) = startup {
                 errors.push(format!("startup: {error:#}"));
-                group.failed.store(true, Ordering::SeqCst);
-                group.shutdown.request();
-            }
-            while !group.shutdown.is_requested() {
-                thread::sleep(Duration::from_millis(1));
-            }
-            let deadline = Instant::now() + WORKER_TIMEOUT;
-            while workers.iter().any(|(_, worker)| !worker.is_finished()) {
-                if Instant::now() >= deadline {
-                    eprintln!(
-                        "XdpApp worker failed to stop; aborting rather than detaching a live AF_XDP owner"
-                    );
-                    std::process::abort();
-                }
-                thread::sleep(Duration::from_millis(1));
+                group.fail();
             }
             for (queue, worker) in workers {
                 if let Err(error) = worker.join().map_err(panic_error).and_then(|result| result) {
@@ -341,6 +330,13 @@ struct Group {
     failed: AtomicBool,
     ports: PortRegistry,
     udp_ports: UdpPortRegistry,
+}
+
+impl Group {
+    fn fail(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        self.shutdown.request();
+    }
 }
 
 fn interface_mac(interface: &str) -> Result<EthernetAddress> {
@@ -407,40 +403,10 @@ where
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
-    let (device, handle) = {
+    let (mut device, handle, result) = {
         let local = LocalSet::new();
         runtime.block_on(local.run_until(async {
-            let mut device = XdpDevice::open_on_queue(&app.interface, queue, app.mode)?;
-            if let Some(fanout) = fanout {
-                device = device.with_arp_fanout(fanout)?;
-            }
-            let mut config = Config::new(mac.into());
-            config.random_seed =
-                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64 ^ u64::from(queue);
-            let mut interface = Interface::new(config, &mut device, StackInstant::ZERO);
-            interface.update_ip_addrs(|addresses| {
-                addresses
-                    .push(app.address.into())
-                    .expect("one address fits");
-            });
-            if let Some(gateway) = app.gateway {
-                interface
-                    .routes_mut()
-                    .add_default_ipv4_route(gateway)
-                    .context("configure IPv4 default gateway")?;
-            }
-            let mut reactor = Reactor::new_with_port_registries(
-                device,
-                interface,
-                group.ports.clone(),
-                group.udp_ports.clone(),
-            );
-            if let Some(rss) = &app.rss {
-                reactor = reactor.with_rss(rss.clone())?;
-            }
-            if let Some(rss) = &app.udp_rss {
-                reactor = reactor.with_udp_rss(rss.clone())?;
-            }
+            let reactor = prepare_reactor(app, queue, mac, fanout, group)?;
             let handle = reactor.handle();
             let context = WorkerContext {
                 queue_id: queue,
@@ -448,53 +414,131 @@ where
                 shutdown: group.shutdown.clone(),
             };
             ready.try_send(())?;
-            let application = async {
-                let work = async {
-                    group
-                        .started
-                        .subscribe()
-                        .wait_for(|started| *started)
-                        .await
-                        .context("startup gate disconnected")?;
-                    factory(context).await?;
-                    if group.completed.fetch_add(1, Ordering::SeqCst) + 1 == app.queues.len() {
-                        group.shutdown.request();
-                    }
-                    group.shutdown.cancelled().await;
-                    Ok::<(), anyhow::Error>(())
-                };
-                tokio::select! {
-                    biased;
-                    result = work => result?,
-                    () = group.shutdown.cancelled() => {}
-                }
-                if group.completed.load(Ordering::SeqCst) == app.queues.len() {
-                    tokio::time::timeout(Duration::from_secs(3), async {
-                        while handle.socket_count() != 0 {
-                            crate::runtime::yield_now().await;
-                        }
-                    })
-                    .await
-                    .context("application finished but TCP sockets did not close")?;
-                }
-                handle.shutdown();
-                Ok::<(), anyhow::Error>(())
-            };
+            let application = run_application(context, group, app.queues.len(), factory);
             let driving = async {
-                let device = reactor.run().await?;
-                ensure!(
-                    group.shutdown.is_requested(),
-                    "reactor stopped before group shutdown"
-                );
-                Ok::<_, anyhow::Error>(device)
+                let (device, result) = reactor.run_retaining_device().await;
+                let result = result.and_then(|()| {
+                    ensure!(
+                        group.shutdown.is_requested(),
+                        "reactor stopped before group shutdown"
+                    );
+                    Ok(())
+                });
+                if result.is_err() {
+                    group.fail();
+                }
+                (device, result)
             };
-            let (device, ()) = tokio::try_join!(driving, application)?;
-            Ok::<_, anyhow::Error>((device, handle))
+            let ((device, driving), application) = tokio::join!(driving, application);
+            let result = combine_worker_results(driving, application);
+            Ok::<_, anyhow::Error>((device, handle, result))
         }))?
     };
+    let cleanup = runtime.block_on(drain_and_validate(&mut device, &handle, queue));
+    combine_worker_results(result, cleanup.context("worker cleanup"))?;
+    Ok(device)
+}
+
+fn prepare_reactor(
+    app: &XdpApp,
+    queue: u32,
+    mac: EthernetAddress,
+    fanout: Option<ArpFanout>,
+    group: &Group,
+) -> Result<Reactor> {
+    let mut device = XdpDevice::open_on_queue(&app.interface, queue, app.mode)?;
+    if let Some(fanout) = fanout {
+        device = device.with_arp_fanout(fanout)?;
+    }
+    let mut config = Config::new(mac.into());
+    config.random_seed =
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64 ^ u64::from(queue);
+    let mut interface = Interface::new(config, &mut device, StackInstant::ZERO);
+    interface.update_ip_addrs(|addresses| {
+        addresses
+            .push(app.address.into())
+            .expect("one address fits");
+    });
+    if let Some(gateway) = app.gateway {
+        interface
+            .routes_mut()
+            .add_default_ipv4_route(gateway)
+            .context("configure IPv4 default gateway")?;
+    }
+    let mut reactor = Reactor::new_with_port_registries(
+        device,
+        interface,
+        group.ports.clone(),
+        group.udp_ports.clone(),
+    );
+    if let Some(rss) = &app.rss {
+        reactor = reactor.with_rss(rss.clone())?;
+    }
+    if let Some(rss) = &app.udp_rss {
+        reactor = reactor.with_udp_rss(rss.clone())?;
+    }
+    Ok(reactor)
+}
+
+async fn run_application<F, Fut>(
+    context: WorkerContext,
+    group: &Group,
+    worker_count: usize,
+    factory: &F,
+) -> Result<()>
+where
+    F: Fn(WorkerContext) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let handle = context.reactor.clone();
+    let work = async {
+        group
+            .started
+            .subscribe()
+            .wait_for(|started| *started)
+            .await
+            .context("startup gate disconnected")?;
+        factory(context).await?;
+        if group.completed.fetch_add(1, Ordering::SeqCst) + 1 == worker_count {
+            group.shutdown.request();
+        }
+        group.shutdown.cancelled().await;
+        Ok::<(), anyhow::Error>(())
+    };
+    let result = async {
+        tokio::select! {
+            biased;
+            result = work => result?,
+            () = group.shutdown.cancelled() => {}
+        }
+        if group.completed.load(Ordering::SeqCst) == worker_count {
+            while handle.socket_count() != 0 {
+                crate::runtime::yield_now().await;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        group.fail();
+    }
+    handle.shutdown();
+    result
+}
+
+async fn drain_and_validate(
+    device: &mut XdpDevice,
+    handle: &ReactorHandle,
+    queue: u32,
+) -> Result<()> {
+    while device.packet_socket().frame_counts().tx_free != POOL_SIZE {
+        device.progress().context("worker TX recovery")?;
+        crate::runtime::yield_now().await;
+    }
+    handle.record_device_statistics(device);
     ensure!(
         handle.socket_count() == 0,
-        "queue {queue} retained TCP sockets after local task cancellation"
+        "queue {queue} retained sockets after local task cancellation"
     );
     let socket = device.packet_socket();
     let frames = socket.frame_counts();
@@ -518,7 +562,17 @@ where
         kernel.rx_invalid_descs() == 0 && kernel.tx_invalid_descs() == 0,
         "queue {queue} invalid descriptors: {kernel:?}"
     );
-    Ok(device)
+    Ok(())
+}
+
+fn combine_worker_results(primary: Result<()>, secondary: Result<()>) -> Result<()> {
+    match (primary, secondary) {
+        (Err(primary), Err(secondary)) => {
+            Err(primary.context(format!("worker also failed: {secondary:#}")))
+        }
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 #[cfg(test)]

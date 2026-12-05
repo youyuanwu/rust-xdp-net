@@ -6,7 +6,7 @@ TCP, bounded ARP-reply fan-out, and opt-in RSS-aware client ports are implemente
 Explicit fixed-port UDP servers also use these workers and ARP endpoints.
 Fixed-peer UDP clients now have their own RSS policy and shared UDP reservations.
 Active opens pass deterministic two-worker reply steering, not physical RSS.
-The remaining control-overload and active-open failure gates come before axum,
+The remaining active-open failure and readiness gates come before axum,
 HTTP/2, or tonic.
 See [Design.md](Design.md) for the overall roadmap.
 
@@ -70,9 +70,11 @@ Normal runner teardown verifies socket/frame/TX reclamation and no attachment.
 This establishes deterministic virtual steering, worker-local passive/active TCP,
 ARP sharing, and coordinated lifecycle behavior in the tested environment.
 The [ARP-focused cases](../crates/xdp-net-test/tests/networking/arp.rs) also verify
-transient inbox saturation/retry recovery under TCP traffic;
-it does not establish fatal disconnection under traffic, physical-NIC RSS, or
-performance scaling.
+transient inbox saturation/retry recovery under TCP traffic and fatal loss of
+either ARP ring endpoint with live TCP/UDP flows. Pending receive I/O observes
+queue-specific `BrokenPipe`; group cleanup validates sockets, frames, queued TX,
+descriptors and no attachment within three seconds of injection.
+It does not establish active-open worker failure, physical-NIC RSS, or performance scaling.
 
 The [UDP cases](../crates/xdp-net-test/tests/networking/udp.rs) additionally verify
 fixed-port server opt-in on both workers. Four simultaneous Linux flows, two per
@@ -337,7 +339,7 @@ single-queue defaults remain unchanged.
 The dedicated [RSS-aware TCP active-open design](RSS.md) owns usage, allocation,
 lease/hold-down lifecycle, Linux query requirements, deployment contracts, test
 evidence, limitations, and the F-Stack comparison. Physical RSS and the remaining
-control-overload and active-open failure gates are still outstanding.
+active-open failure and readiness gates are still outstanding.
 
 ## ARP and neighbor caches
 
@@ -410,7 +412,7 @@ AF_PACKET socket. Tests either poll both AF_XDP sockets on the test thread or
 use a distinct owning thread per queue. The two-namespace TCP topology and
 worker-local stack setup are also implemented for passive opens. Active opens
 use explicit reply rules and RSS-aware port selection; physical RSS placement
-and fatal disconnection under traffic remain separate gates. Neighbor expiry and
+and active-open failure under traffic remain separate gates. Neighbor expiry and
 re-resolution now pass for on-link and gateway peers. A controlled live-traffic
 case also verifies a full inbox, five counted drops including a required reply,
 queue-zero TCP progress, fresh queue-one ARP retry, exact 1 MiB on both queues,
@@ -687,7 +689,7 @@ The infrastructure must support the following cases:
 | Neighbors | Dynamic cold-cache resolution and expiry/re-resolution on every worker, including a reply received on a queue other than the worker needing it |
 | Isolation and progress | Pressure on one queue does not stop another worker's traffic or timers; all queues retain bounded resources |
 | Lifecycle | Invalid/duplicate queue failure, injected partial-startup failure, worker failure, and bounded cleanup without detaching another live queue's program |
-| Control saturation | Bounded ARP inbox and round budget; overflow is counted and recovers through discovery while TCP progresses; disconnection fails explicitly |
+| Control saturation | Bounded ARP inbox and round budget; overflow is counted and recovers through discovery while TCP progresses; actual endpoint loss wakes pending TCP/UDP I/O and fails the group with bounded cleanup |
 | Regression | Existing single-queue raw, async TCP, HTTP/1.1, and panic-cleanup cases continue to pass |
 
 Final success requires per-worker socket reclamation, complete TX-buffer
@@ -712,15 +714,15 @@ turning the integration suite into an unbounded sleep.
    startup/error/panic cleanup, and a group drain/release barrier.
    Shared port reservations and opt-in RSS-aware active opens now pass eight
    simultaneous Linux-peer connections with deterministic reverse steering.
-5. Complete the remaining active-open failure-under-traffic and
-   fatal control-disconnection gates above. Only then resume
+5. Fatal producer/consumer ARP disconnection now passes with live TCP/UDP flows.
+   Complete active-open failure-under-traffic and readiness/map-publication gates. Only then resume
    axum, HTTP/2, and tonic integration.
 6. Separately validate native-NIC RSS and benchmark scaling. Report throughput,
    latency, CPU including idle use, memory, and drops against a matched
    single-queue/kernel baseline.
 
-Remaining questions include physical RSS validation, active-open failure under
-traffic, and fatal control-disconnection under traffic.
+Remaining questions include physical RSS validation and active-open failure under
+traffic.
 Production readiness/map-publication ownership still needs review beyond the
 fixture's clients-after-readiness ordering. Do not paper over these with fallback behavior or
 add unrelated abstractions to anticipate them.

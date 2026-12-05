@@ -286,8 +286,9 @@ identity was rejected, and renaming its dummy interface did not affect the
 retained query. Only the isolated dummy interface was modified.
 
 Still required: physical-NIC RSS acceptance with an approved dedicated interface
-and independent peer, active-open failure under traffic, and the remaining
-fatal control-disconnection-under-traffic gates in [MultiQueue.md](MultiQueue.md).
+and independent peer, active-open failure under traffic, and readiness/map
+publication ownership in [MultiQueue.md](MultiQueue.md). Fatal ARP endpoint
+disconnection now passes with established TCP/UDP flows and pending receive I/O.
 Virtual steering does not establish RSS behavior or performance scaling.
 
 ## F-Stack prior art
