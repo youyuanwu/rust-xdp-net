@@ -1,7 +1,7 @@
 # Design: AF_XDP-backed async networking
 
 Status: owned packet queues, sustained raw-I/O verification, smoltcp TCP/IP,
-a cooperative reactor with thread-local futures-io TCP, and
+a cooperative reactor with thread-local futures-io TCP and async IPv4 UDP, and
 hyper HTTP/1.1 interoperability through tokio-util compatibility are implemented.
 Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
 queue-owning workers are also implemented. Two-queue passive TCP now verifies a
@@ -21,7 +21,7 @@ Build an AF_XDP-backed Rust networking library with capabilities similar to
 - Async TCP listeners and streams.
 - Integration with Tokio, hyper, axum, and tonic.
 - Multi-queue, queue-per-worker TCP scaling before further framework integration.
-- Eventually, UDP.
+- Single-queue async IPv4 UDP; multi-queue UDP remains separate.
 
 Replace the DPDK packet-I/O backend, not the TCP/IP stack. Functional parity and
 performance parity are separate goals. AF_XDP still involves kernel execution;
@@ -560,8 +560,14 @@ Add gates in increasing dependency order:
 4. tonic unary and streaming gRPC.
 
 Check exact bodies, large bodies, backpressure, cancellation, and graceful
-shutdown. Add client adapters, TLS, UDP, QUIC, and HTTP/3 as separate follow-up
+shutdown. Add client adapters, TLS, multi-queue UDP, QUIC, and HTTP/3 as separate follow-up
 features, not prerequisites for the initial TCP milestone.
+
+Single-queue UDP now uses the existing smoltcp interface/reactor, dynamic ARP,
+and optional gateway. Its independent packet/byte bounds, datagram semantics,
+immediate close/drop, and Linux-peer evidence are described in the
+[README](../README.md#single-queue-udp). It does not enable multi-queue UDP:
+TCP RSS parameters are not evidence of UDP reply placement.
 
 ### 7. Native NIC operation
 

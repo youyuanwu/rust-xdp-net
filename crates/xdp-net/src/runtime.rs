@@ -6,14 +6,17 @@ use std::{
     future::poll_fn,
     io,
     rc::Rc,
-    task::Poll,
+    task::{Poll, Waker},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use smoltcp::{
     iface::{Interface, PollIngressSingleResult, SocketHandle, SocketSet},
-    socket::tcp::{self, State},
+    socket::{
+        Socket,
+        tcp::{self, State},
+    },
     time::Instant as StackInstant,
 };
 
@@ -38,7 +41,9 @@ pub(crate) struct Shared {
     pub(crate) ports: PortRegistry,
     pub(crate) queue_id: u32,
     pub(crate) port_leases: HashMap<SocketHandle, Rc<PortLease>>,
+    pub(crate) udp_send_waiters: HashMap<SocketHandle, (usize, Waker)>,
     pub(crate) active_open_supported: bool,
+    pub(crate) udp_supported: bool,
     pub(crate) rss: Option<RssConfig>,
     #[cfg(feature = "test-util")]
     arp_copies_paused: Option<bool>,
@@ -63,7 +68,9 @@ impl Shared {
             ports,
             queue_id,
             port_leases: HashMap::new(),
+            udp_send_waiters: HashMap::new(),
             active_open_supported: true,
+            udp_supported: true,
             rss: None,
             #[cfg(feature = "test-util")]
             arp_copies_paused: None,
@@ -120,14 +127,19 @@ impl Shared {
         if self.failure.is_none() {
             self.failure = Some(message);
             for (handle, socket) in self.sockets.iter_mut() {
-                let smoltcp::socket::Socket::Tcp(socket) = socket;
-                if !matches!(socket.state(), State::Listen | State::Closed)
-                    && let Some(lease) = self.port_leases.get(&handle)
-                {
-                    lease.hold_until(Instant::now() + REUSE_DELAY);
+                match socket {
+                    Socket::Tcp(socket) => {
+                        if !matches!(socket.state(), State::Listen | State::Closed)
+                            && let Some(lease) = self.port_leases.get(&handle)
+                        {
+                            lease.hold_until(Instant::now() + REUSE_DELAY);
+                        }
+                        socket.abort();
+                    }
+                    Socket::Udp(socket) => socket.close(),
                 }
-                socket.abort();
             }
+            self.udp_send_waiters.clear();
         }
     }
 
@@ -142,17 +154,36 @@ impl Shared {
     }
 
     fn hold_time_wait_port(&self, handle: SocketHandle) {
-        if self.sockets.get::<tcp::Socket>(handle).state() == State::TimeWait
+        if let Socket::Tcp(socket) = self.sockets.get(handle)
+            && socket.state() == State::TimeWait
             && let Some(lease) = self.port_leases.get(&handle)
         {
             lease.hold_until(Instant::now() + REUSE_DELAY);
         }
     }
 
-    fn remove_socket(&mut self, handle: SocketHandle) {
+    pub(crate) fn remove_socket(&mut self, handle: SocketHandle) {
         self.hold_time_wait_port(handle);
         self.sockets.remove(handle);
         self.port_leases.remove(&handle);
+        self.udp_send_waiters.remove(&handle);
+    }
+
+    pub(crate) fn wake_udp_send_waiters(&mut self) {
+        // smoltcp can reclaim TX padding without invoking its UDP send waker.
+        let sockets = &self.sockets;
+        self.udp_send_waiters.retain(|handle, (queued, waker)| {
+            if sockets
+                .get::<smoltcp::socket::udp::Socket>(*handle)
+                .send_queue()
+                < *queued
+            {
+                waker.wake_by_ref();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub(crate) fn reap(&mut self) -> Result<()> {
@@ -186,7 +217,7 @@ pub struct ReactorStats {
     pub arp: ArpStats,
 }
 
-/// A thread-local handle used to create TCP sockets and request reactor shutdown.
+/// A thread-local handle used to create TCP/UDP sockets and request shutdown.
 ///
 /// The handle and sockets are deliberately not `Send`/`Sync`. On Tokio, use a
 /// current-thread runtime with `LocalSet` and `spawn_local`.
@@ -276,6 +307,7 @@ impl Reactor {
     pub fn new_with_ports(device: XdpDevice, interface: Interface, ports: PortRegistry) -> Self {
         let mut shared = Shared::with_ports(interface, device.queue_id(), ports);
         shared.active_open_supported = !device.shares_arp();
+        shared.udp_supported = !device.shares_arp();
         #[cfg(feature = "test-util")]
         {
             shared.arp_copies_paused =
@@ -341,6 +373,7 @@ impl Reactor {
             }
         }
         interface.poll_egress(timestamp, device, sockets);
+        shared.wake_udp_send_waiters();
         device.progress()?;
         shared.reap()?;
         shared.statistics = ReactorStats {

@@ -10,6 +10,7 @@ mod device;
 mod interface;
 pub mod runtime;
 pub mod tcp;
+pub mod udp;
 
 #[cfg(feature = "tokio")]
 pub use app::{ShutdownHandle, WorkerContext, XdpApp};
