@@ -3,6 +3,7 @@
 Status: partially implemented. Explicit queue/mode selection, isolated two-queue
 raw delivery, and queue-owning test workers are complete. Worker-local passive
 TCP, bounded ARP-reply fan-out, and opt-in RSS-aware client ports are implemented.
+Explicit fixed-port UDP servers also use these workers and ARP endpoints.
 Active opens pass deterministic two-worker reply steering, not physical RSS.
 The remaining control-overload and active-open failure gates come before axum,
 HTTP/2, or tonic.
@@ -72,6 +73,22 @@ transient inbox saturation/retry recovery under TCP traffic;
 it does not establish fatal disconnection under traffic, physical-NIC RSS, or
 performance scaling.
 
+The [UDP cases](../crates/xdp-net-test/tests/networking/udp.rs) additionally verify
+fixed-port server opt-in on both workers. Four simultaneous Linux flows, two per
+worker, each exchange more than 1 MiB with exact datagram boundaries, payloads,
+metadata, and per-flow ordering. Fixed UDP rules share the TCP test helper's
+ARP steering, queue-action readback, and counters, with protocol 17 instead of 6.
+Queue one replies from a cold cache before other traffic starts; balanced
+fan-out/consumption proves normal queue-zero ARP sharing.
+
+The same service works for off-subnet clients through an isolated gateway.
+Independent capture checks UDP/IP lengths and checksums, gateway ARP, and
+remote IP/gateway MAC destinations. A separate pressure case withholds queue
+zero's UDP consumer, not its reactor: a one-slot RX inbox retains one datagram
+and drops two more, queue one completes 1 MiB, and both queue-zero rounds and
+post-drain delivery progress. Runner teardown checks sockets, frame ownership,
+TX reclamation, descriptors, and no remaining attachment.
+
 ## Goal and scope
 
 Run one userspace TCP service across multiple RX queues and worker threads,
@@ -84,8 +101,26 @@ single-queue API, generic-XDP/copy-mode tests, and hyper HTTP/1.1 behavior.
 
 Not included: shared UMEM, application-level cross-thread stream handles,
 connection migration, dynamic worker resizing, CPU affinity, jumbo frames,
-hardware offloads, UDP, or zero-copy. Multi-queue correctness is not a
+hardware offloads, general UDP clients, or zero-copy. Multi-queue correctness is not a
 performance claim.
+
+### Opt-in UDP service contract
+
+`UdpSocket::bind_server` permits the same fixed nonzero service port on every
+worker; duplicate binds within a worker remain errors and TCP ports are separate.
+Ordinary `UdpSocket::bind` still rejects ARP-sharing workers, even with TCP RSS.
+The explicit server API also works on one queue but never allocates an ephemeral
+port. It reuses the existing interface, bounded socket buffers, reactor, ARP
+sharing, gateway routing, and fail-stop group lifecycle.
+
+The deployment must keep each UDP flow on its owning queue and steer all ARP to
+queue zero. Every selected receive queue needs a bound server. Replies must use
+the socket/worker that received the request; DPDK-style `send_to` does not enforce
+this contract with a token. Arbitrary outbound destinations can return to a
+different worker, so server opt-in is not an RSS-aware client policy.
+There is no cross-queue datagram forwarding, connection migration, shared UDP
+socket, or implicit NIC reconfiguration. UDP-specific NIC hashing and physical
+placement remain separate validation; TCP RSS parameters are insufficient.
 
 ## Relationship to DPDK RSS
 

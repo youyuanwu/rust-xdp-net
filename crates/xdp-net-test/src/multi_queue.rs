@@ -1,4 +1,4 @@
-//! Deterministic two-queue raw and TCP tests, not production RSS.
+//! Deterministic two-queue raw, TCP, and UDP tests, not production RSS.
 //!
 //! Linux AF_PACKET peer -> TC-selected TX queue on xdp-tx -> veth ->
 //! matching RX queue and AF_XDP socket on xdp-rx.
@@ -6,7 +6,7 @@
 //! The original probes poll both sockets on the test thread; [`Workers`] instead
 //! constructs and drives each socket/UMEM on its own thread. Raw phases use
 //! [`sender`] inside [`crate::multi_queue_topology`], changing steering only
-//! between completed sends. TCP uses [`TcpSteering`] inside
+//! between completed sends. TCP/UDP use [`TcpSteering`]/[`UdpSteering`] inside
 //! [`crate::multi_queue_tcp_topology`] and the public XdpApp runner, retaining
 //! fixed flow rules until every connection has closed. [`Workers::start_tcp_pause`]
 //! is reserved for low-level reactor pause/resume tests.
@@ -66,14 +66,12 @@ fn multiq(interface: &str) -> Result<()> {
 }
 
 /// Fixture-owned Linux TCP tuple rules, held stable until every flow is closed.
-pub struct TcpSteering {
-    flows: Vec<(u16, usize)>,
-}
+pub struct TcpSteering(FlowSteering);
 
 impl TcpSteering {
     /// Steer ARP to queue zero and each declared client source port to its owner.
     pub fn new(flows: &[(u16, usize)]) -> Result<Self> {
-        Self::install(crate::CLIENT, flows, 8000, false)
+        FlowSteering::install(Transport::Tcp, crate::CLIENT, flows, 8000, false).map(Self)
     }
 
     /// Steer Linux-server replies to declared userspace client ports.
@@ -90,22 +88,88 @@ impl TcpSteering {
         service_port: u16,
         flows: &[(u16, usize)],
     ) -> Result<Self> {
-        Self::install(remote, flows, service_port, true)
+        FlowSteering::install(Transport::Tcp, remote, flows, service_port, true).map(Self)
     }
 
+    /// Read back each installed queue action and its actual packet count.
+    pub fn packets(&self) -> Result<Vec<u64>> {
+        self.0.packets()
+    }
+}
+
+/// Fixture-owned UDP service flows, stable until all datagrams are exchanged.
+pub struct UdpSteering(FlowSteering);
+
+impl UdpSteering {
+    /// Steer ARP to queue zero and each declared client source port to its owner.
+    pub fn new(service_port: u16, flows: &[(u16, usize)]) -> Result<Self> {
+        Self::from_remote(crate::CLIENT, service_port, flows)
+    }
+
+    /// Match an off-subnet client even when its datagrams arrive via a router.
+    pub fn from_remote(
+        remote: Ipv4Addr,
+        service_port: u16,
+        flows: &[(u16, usize)],
+    ) -> Result<Self> {
+        FlowSteering::install(Transport::Udp, remote, flows, service_port, false).map(Self)
+    }
+
+    /// Read back each installed queue action and its actual packet count.
+    pub fn packets(&self) -> Result<Vec<u64>> {
+        self.0.packets()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Transport {
+    Tcp,
+    Udp,
+}
+
+impl Transport {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        }
+    }
+
+    fn ip_protocol(self) -> &'static str {
+        match self {
+            Self::Tcp => "6",
+            Self::Udp => "17",
+        }
+    }
+}
+
+struct FlowSteering {
+    flows: Vec<(u16, usize)>,
+    transport: Transport,
+}
+
+impl FlowSteering {
     fn install(
+        transport: Transport,
         remote: Ipv4Addr,
         flows: &[(u16, usize)],
         service_port: u16,
         replies: bool,
     ) -> Result<Self> {
-        ensure!(service_port != 0, "TCP service port must be nonzero");
-        ensure!(!flows.is_empty(), "TCP steering needs declared flows");
+        let protocol = transport.name();
+        ensure!(service_port != 0, "{protocol} service port must be nonzero");
+        ensure!(
+            !flows.is_empty(),
+            "{protocol} steering needs declared flows"
+        );
         for (index, (port, queue)) in flows.iter().enumerate() {
-            ensure!(*port != 0 && *queue < 2, "invalid TCP steering tuple");
+            ensure!(
+                *port != 0 && *queue < 2,
+                "invalid {protocol} steering tuple"
+            );
             ensure!(
                 !flows[..index].iter().any(|(other, _)| other == port),
-                "duplicate declared TCP port"
+                "duplicate declared {protocol} port"
             );
         }
         multiq("client0")?;
@@ -161,7 +225,7 @@ impl TcpSteering {
                     "match",
                     "ip",
                     "protocol",
-                    "6",
+                    transport.ip_protocol(),
                     "0xff",
                     "match",
                     "ip",
@@ -182,6 +246,7 @@ impl TcpSteering {
         }
         let steering = Self {
             flows: flows.to_vec(),
+            transport,
         };
         steering.packets()?;
         Ok(steering)
@@ -189,6 +254,7 @@ impl TcpSteering {
 
     /// Read back each installed queue action and its actual packet count.
     pub fn packets(&self) -> Result<Vec<u64>> {
+        let protocol = self.transport.name();
         let filters: Vec<Value> = serde_json::from_str(&command(
             "tc",
             &[
@@ -200,15 +266,17 @@ impl TcpSteering {
                 .iter()
                 .filter(|filter| filter["pref"].as_u64() == Some(pref as u64))
                 .find_map(|filter| filter.get("options")?.get("actions")?.as_array()?.first())
-                .with_context(|| format!("missing TCP steering preference {pref}: {filters:?}"))?;
+                .with_context(|| {
+                    format!("missing {protocol} steering preference {pref}: {filters:?}")
+                })?;
             ensure!(
                 action["kind"] == "skbedit"
                     && action["queue_mapping"].as_u64() == Some(queue as u64),
-                "incorrect TCP steering: {action}"
+                "incorrect {protocol} steering: {action}"
             );
             action["stats"]["packets"]
                 .as_u64()
-                .context("missing TCP steering packet counter")
+                .with_context(|| format!("missing {protocol} steering packet counter"))
         };
         counter(1, 0)?;
         self.flows

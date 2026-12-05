@@ -89,14 +89,47 @@ impl UdpSocket {
     /// UDP ports are exclusive within this reactor, independent of TCP ports.
     /// UDP and TCP share the reactor's 128-socket limit. ARP-sharing multi-queue
     /// reactors return `Unsupported`, even with TCP RSS configured, before
-    /// allocating any socket or buffer. No kernel socket or route is created.
+    /// allocating any socket or buffer; use [`Self::bind_server`] only for a
+    /// steered fixed-port service. No kernel socket or route is created.
     pub fn bind(reactor: &ReactorHandle, port: u16, options: UdpOptions) -> io::Result<Self> {
+        Self::bind_with_mode(reactor, port, options, false)
+    }
+
+    /// Opt in to a fixed-port UDP service, including on ARP-sharing workers.
+    ///
+    /// Bind the same nonzero service port on every receiving worker. The
+    /// deployment must keep each flow's ingress on one queue and all network
+    /// ARP on queue zero. Reply only from the socket/worker that received the
+    /// request; arbitrary outbound destinations are not receive-placement safe.
+    /// This contract is not enforced by `send_to`, and no steering is installed.
+    /// TCP RSS settings do not establish UDP placement. Ordinary [`Self::bind`]
+    /// remains guarded on these workers, including fixed-port clients.
+    pub fn bind_server(
+        reactor: &ReactorHandle,
+        port: u16,
+        options: UdpOptions,
+    ) -> io::Result<Self> {
+        if port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UDP server port must be nonzero",
+            ));
+        }
+        Self::bind_with_mode(reactor, port, options, true)
+    }
+
+    fn bind_with_mode(
+        reactor: &ReactorHandle,
+        port: u16,
+        options: UdpOptions,
+        server: bool,
+    ) -> io::Result<Self> {
         let mut shared = reactor.shared.borrow_mut();
         shared.check()?;
-        if !shared.udp_supported {
+        if !shared.udp_supported && !server {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "multi-queue UDP receive placement is not supported",
+                "multi-queue UDP bind requires bind_server and verified service steering",
             ));
         }
         shared.capacity(1)?;
@@ -599,6 +632,37 @@ mod tests {
         ));
         drop(sockets.pop());
         network.bind(9000);
+    }
+
+    #[test]
+    fn server_binding_is_explicit_fixed_port_and_preserves_client_guards() {
+        for multi_queue in [false, true] {
+            let network = Network::new();
+            network.reactor.shared.borrow_mut().udp_supported = !multi_queue;
+            assert!(matches!(
+                UdpSocket::bind_server(&network.reactor, 0, SMALL),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput
+            ));
+            assert_eq!(network.reactor.socket_count(), 0);
+            let server = UdpSocket::bind_server(&network.reactor, 8000, SMALL).unwrap();
+            assert_eq!(server.local_addr().unwrap(), SocketAddrV4::new(LOCAL, 8000));
+            assert!(matches!(
+                UdpSocket::bind_server(&network.reactor, 8000, SMALL),
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse
+            ));
+            if multi_queue {
+                for port in [0, 8001] {
+                    assert!(matches!(
+                        UdpSocket::bind(&network.reactor, port, SMALL),
+                        Err(error) if error.kind() == io::ErrorKind::Unsupported
+                    ));
+                }
+                assert_eq!(network.reactor.socket_count(), 1);
+            }
+            drop(server);
+            assert_eq!(network.reactor.socket_count(), 0);
+            UdpSocket::bind_server(&network.reactor, 8000, SMALL).unwrap();
+        }
     }
 
     #[test]
