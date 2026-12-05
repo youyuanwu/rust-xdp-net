@@ -176,7 +176,14 @@ JoinHandle around the blocking runner.
 The [runner implementation](../crates/xdp-net/src/app.rs) separates reactor
 preparation, application lifecycle, and drain/validation. Worker orchestration
 joins both futures and drops the LocalSet before validating reclaimed resources;
-group failure signaling is shared across startup and runtime error paths.
+A single watched lifecycle state carries startup, shutdown, application
+completion, stopped-worker counts, and failure. The main thread prepares shared
+configuration, starts worker threads, broadcasts start, and joins them. Each
+worker retains its device and awaits that same Tokio `watch` on its existing
+runtime until all peers stop or the group fails; there is no separate worker-group
+framework, sleep-based polling, or new runtime. Local tasks are cancelled and
+resources validated before this wait. Failure notifications also release waiting
+peers after partial startup or a panic. TCP and UDP port reservations remain independent.
 This fail-stop policy applies to broken
 worker/steering invariants, not transient inbox congestion. It does not establish
 production overload resilience.
