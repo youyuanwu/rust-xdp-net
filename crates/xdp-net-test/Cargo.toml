@@ -7,7 +7,7 @@ description = "Rust AF_XDP integration-test support"
 publish = false
 
 [features]
-integration = []
+integration = ["xdp-net/test-util"]
 
 [dependencies]
 anyhow.workspace = true

@@ -7,7 +7,7 @@ Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
 queue-owning workers are also implemented. Two-queue passive TCP now verifies a
 shared address/port, stable flow ownership, and bounded ARP-reply sharing.
 RSS-aware multi-queue active opens are implemented and verified with explicit
-veth reply steering, not physical RSS. The remaining neighbor/control gates come before
+veth reply steering, not physical RSS. The remaining control/failure gates come before
 axum, HTTP/2, and tonic; those features are not implemented yet.
 The dedicated [multi-queue design](MultiQueue.md) defines the proposed
 ownership, steering, control-plane, lifecycle, and acceptance gates.
@@ -31,7 +31,7 @@ native XDP nor AF_XDP zero-copy implies application-level zero-copy.
 Async userspace TCP now communicates with an ordinary
 Linux peer over isolated veths. Hyper HTTP/1.1 now works on Tokio LocalSet;
 multi-queue passive TCP and opt-in RSS-aware clients now work too, with
-deterministic virtual steering. The next steps are the remaining neighbor/control
+deterministic virtual steering. The next steps are the remaining control/failure
 gates and physical-NIC reply-placement validation.
 Defer axum routing until those gates pass, keeping the existing single-queue
 and HTTP tests as regression gates.
@@ -142,9 +142,15 @@ startup rollback and failure/panic cleanup use XdpApp. A low-level
 single-connection fixture remains solely for acknowledged reactor pausing.
 Successful public-runner teardown checks frame/socket ownership and invalid
 descriptors directly instead of depending on fixture-only final reports.
-Unprivileged tests verify reply validation, saturation/disconnect
-errors, and normal neighbor learning/expiry/re-learning with controlled time.
-Active opens and full neighbor/control gates remain; these tests do not establish
+Unprivileged tests verify reply validation, counted overflow/recovery, fatal
+disconnect errors, and normal neighbor learning/expiry/re-learning with controlled time.
+End-to-end on-link/gateway neighbor expiry and re-resolution now pass on both
+worker devices with persistent connections, fresh wire ARP requests, and
+controlled stack time rather than long sleeps. The
+[ARP-focused cases](../crates/xdp-net-test/tests/networking/arp.rs) verify transient inbox overflow recovery
+also passes with live TCP: copies are dropped/countable, queue zero progresses,
+and queue one retries discovery before completing its transfer. Fatal control
+disconnection and active-open failure-under-traffic gates remain; these tests do not establish
 physical-NIC RSS. See [MultiQueue.md](MultiQueue.md) for scope.
 
 Optional `XdpApp::gateway` installs an IPv4 default route in every worker's
@@ -628,7 +634,7 @@ DPDK-equivalent performance from functional parity.
    ARP-sharing, isolation, and lifecycle tests. Shared port ownership is also
    implemented, along with opt-in RSS-aware client ports and read-only Linux
    RSS querying. Active opens pass deterministic two-worker reply steering.
-   Next: the remaining neighbor/control gates and hardware RSS validation in
+   Next: the remaining control/failure gates and hardware RSS validation in
    [MultiQueue.md](MultiQueue.md).
 7. After multi-queue acceptance passes: axum routing, followed by HTTP/2 and
    tonic integrations with explicit local-executor compatibility checks.
