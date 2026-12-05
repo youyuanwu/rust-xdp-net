@@ -77,6 +77,11 @@ impl XdpDevice {
         self.arp_copies_paused = paused;
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) fn disconnect_arp_endpoint(&mut self) {
+        self.fanout.take();
+    }
+
     /// Drive queues and surface any error encountered by smoltcp's infallible traits.
     pub fn progress(&mut self) -> Result<()> {
         self.copied_this_round = 0;

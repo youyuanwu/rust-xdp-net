@@ -21,6 +21,7 @@ use xdp_net::{
     WorkerContext, XdpApp, XdpMode,
     runtime::ReactorStats,
     tcp::{RssConfig, TcpListener, TcpOptions, TcpStream},
+    udp::{UdpOptions, UdpSocket},
 };
 use xdp_net_test::{
     CLIENT, MIB, Network, ROUTED_PEER, SERVER,
@@ -97,6 +98,11 @@ fn completed_queue_zero_application_keeps_arp_alive() -> Result<()> {
                         bytes += length;
                     }
                     stream.close().await?;
+                    drop(stream);
+                    drop(listener);
+                    while worker.reactor.socket_count() != 0 {
+                        tokio::task::yield_now().await;
+                    }
                     ensure!(bytes == MIB, "incomplete callback echo: {bytes}");
                     ensure!(
                         worker.reactor.statistics().arp.received > 0,
@@ -815,6 +821,51 @@ fn shutdown_cancels_pending_callbacks_and_local_tasks() -> Result<()> {
         ensure!(
             multi_queue::tcp_program_id(network)?.is_none(),
             "shutdown left XDP attached"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn completed_callbacks_cancel_socket_owning_local_tasks() -> Result<()> {
+    topology(false, |network| {
+        let (ready, received) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        network.with_app(
+            XdpApp::new("server0", ADDRESS),
+            move |worker| {
+                let ready = ready.clone();
+                async move {
+                    let socket = UdpSocket::bind(&worker.reactor, 9000, UdpOptions::default())?;
+                    let (task_alive, cancelled) = tokio::sync::oneshot::channel::<()>();
+                    tokio::task::spawn_local(async move {
+                        let _socket = socket;
+                        let _task_alive = task_alive;
+                        std::future::pending::<()>().await;
+                    });
+                    ready.try_send(cancelled)?;
+                    Ok(())
+                }
+            },
+            |_| {
+                let cancelled = received.recv_timeout(Duration::from_secs(3))?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()?;
+                let result = runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), cancelled).await
+                })?;
+                ensure!(result.is_err(), "pending task unexpectedly completed");
+                Ok(())
+            },
+        )?;
+        ensure!(
+            started.elapsed() < Duration::from_secs(3),
+            "callback completion did not cancel leftover tasks promptly"
+        );
+        ensure!(
+            multi_queue::tcp_program_id(network)?.is_none(),
+            "completed shutdown left XDP attached"
         );
         Ok(())
     })
