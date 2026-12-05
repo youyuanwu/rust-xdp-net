@@ -271,6 +271,9 @@ The integration feature also enables `xdp-net/test-util` for
 smoltcp timestamps, including TCP timers; it does not flush neighbor caches or
 change system time. Cleanup deadlines and port reuse holds still use real
 monotonic time. Do not enable this test utility in deployed applications.
+`ReactorHandle::set_arp_copies_paused` additionally allows saturation tests to
+hold only a nonzero worker's copied ARP ingress while its network ingress,
+TCP, and timers continue running.
 
 Filter and list cases using nextest filtersets:
 
@@ -278,6 +281,7 @@ Filter and list cases using nextest filtersets:
 target/debug/xtask run --list
 target/debug/xtask run 'test(raw::)'
 target/debug/xtask run 'test(multi_queue::)'
+target/debug/xtask run 'test(arp::)'
 target/debug/xtask run 'test(async_tcp::)'
 target/debug/xtask run 'test(cancelled) or test(reset)'
 ```
@@ -317,7 +321,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 39 cases are defined in
+All 40 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -400,7 +404,7 @@ pool release is deferred, so immediate same-interface rebind is not guaranteed.
 These raw cases remain separate from the TCP cases below. Physical-NIC RSS
 and performance scaling remain unverified.
 
-### Multi-queue passive TCP: 3 cases
+### Multi-queue passive TCP: 2 cases
 
 - Two owning threads create separate smoltcp interfaces, reactors, and listeners
   for the same `192.0.2.2:8000`, with thread-local streams and no shared stack lock.
@@ -411,8 +415,6 @@ and performance scaling remain unverified.
 - ARP replies deliberately enter queue zero while worker one needs resolution.
   Queue zero distributes replies through preallocated lock-free SPSC rings
   into each other stack's normal receive path.
-- The queue-zero ARP ingress contract is explicit: a real ARP request steered
-  to queue one fails `XdpApp` with the cause preserved through cleanup.
 - Pausing one TCP worker leaves the other worker's established transfer and timer
   progressing; resuming recovers the queued payload and orderly EOF.
 
@@ -420,21 +422,38 @@ Only the reactor-pause case retains a low-level TCP fixture, with one connection
 per queue and acknowledged pause/resume/snapshots. Ordinary workloads and
 startup/error/panic cases no longer use a second general TCP worker runner.
 
+### Multi-queue ARP: 2 cases
+
+The [ARP-focused cases](crates/xdp-net-test/tests/networking/arp.rs) verify:
+
+- A full 16-reply ARP inbox drops/counts copies without stopping either reactor.
+  Queue zero continues an exact 1 MiB transfer; queue one retries discovery after
+  its required reply is dropped, learns a later reply, and transfers another
+  exact 1 MiB. The isolated Linux peer leaves ARP replies to the controlled raw
+  peer, so recovery depends on a fresh wire request rather than a queued reply.
+- The queue-zero ARP ingress contract is explicit: a real ARP request steered
+  to queue one fails `XdpApp` with the cause preserved through cleanup.
+
 Unprivileged tests cover queue-zero membership, ordered multi-consumer delivery,
-ARP saturation/disconnection, unexpected-queue ARP, and normal-stack
+counted ARP overflow/recovery, fatal disconnection, unexpected-queue ARP, and normal-stack
 validation, learning, expiry, and re-learning using controlled time. Each
 nonzero worker's inbox holds 16 fixed 42-byte replies; a reactor round handles
 at most eight copied replies. Queue zero has no copy inbox. The ARP transport's
 lock-free guarantee excludes test lifecycle/control channels and executor/kernel
 operations. Capture uses a read-back-verified, bounded 32 MiB receive buffer
 and drains queued packets before checking for capture loss.
+Full inboxes drop only that destination's copy and increment `ArpStats::overflow`;
+other consumers and queue zero continue. Missing neighbors retry discovery,
+subject to socket timeouts; no persistent cache snapshot or retry queue is added.
+Disconnection and wrong-queue ARP still fail the group explicitly.
 
 Raw-worker controls and the narrow TCP-pause fixture remain test support; normal
 multi-queue TCP tests now exercise the public optional `XdpApp` runner.
 Multi-queue active opens use opt-in RSS-aware port selection, verified against
 explicit deterministic veth reply rules. Without a placement policy,
 ARP-sharing reactors still reject `connect`.
-End-to-end neighbor-expiry/control-saturation gates and physical RSS remain.
+Neighbor expiry and transient ARP overflow recovery are verified. Fatal
+disconnection/active-open failure under traffic and physical RSS remain.
 
 ### Async TCP: 15 cases
 

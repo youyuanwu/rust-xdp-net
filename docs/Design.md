@@ -142,12 +142,15 @@ startup rollback and failure/panic cleanup use XdpApp. A low-level
 single-connection fixture remains solely for acknowledged reactor pausing.
 Successful public-runner teardown checks frame/socket ownership and invalid
 descriptors directly instead of depending on fixture-only final reports.
-Unprivileged tests verify reply validation, saturation/disconnect
-errors, and normal neighbor learning/expiry/re-learning with controlled time.
+Unprivileged tests verify reply validation, counted overflow/recovery, fatal
+disconnect errors, and normal neighbor learning/expiry/re-learning with controlled time.
 End-to-end on-link/gateway neighbor expiry and re-resolution now pass on both
 worker devices with persistent connections, fresh wire ARP requests, and
-controlled stack time rather than long sleeps. Control saturation and
-active-open failure-under-traffic gates remain; these tests do not establish
+controlled stack time rather than long sleeps. The
+[ARP-focused cases](../crates/xdp-net-test/tests/networking/arp.rs) verify transient inbox overflow recovery
+also passes with live TCP: copies are dropped/countable, queue zero progresses,
+and queue one retries discovery before completing its transfer. Fatal control
+disconnection and active-open failure-under-traffic gates remain; these tests do not establish
 physical-NIC RSS. See [MultiQueue.md](MultiQueue.md) for scope.
 
 Optional `XdpApp::gateway` installs an IPv4 default route in every worker's
