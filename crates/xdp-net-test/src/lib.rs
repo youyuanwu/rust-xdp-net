@@ -33,6 +33,7 @@ use xdp_net::{ShutdownHandle, WorkerContext, XdpApp};
 
 pub const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 pub const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+pub const ROUTED_PEER: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
 pub const MIB: usize = 1024 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -136,11 +137,24 @@ impl Drop for NamespaceGuard {
     }
 }
 
+fn run_in_namespace<T: Send>(namespace: &str, run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let _entered = NamespaceGuard::enter(namespace)?;
+                run()
+            })
+            .join()
+            .map_err(|panic| anyhow::anyhow!("network worker panicked: {panic:?}"))?
+    })
+}
+
 pub struct Network {
     namespaces: Vec<String>,
     entered: Option<NamespaceGuard>,
     capture: Option<Capture>,
     server: String,
+    peer: Option<String>,
 }
 
 impl Network {
@@ -158,6 +172,7 @@ impl Network {
             entered: None,
             capture: None,
             server: String::new(),
+            peer: None,
         };
         let run_id =
             std::env::var("RUST_XDP_TEST_RUN").unwrap_or_else(|_| std::process::id().to_string());
@@ -298,6 +313,103 @@ impl Network {
         Ok(network)
     }
 
+    fn create_routed(queues: u32) -> Result<Self> {
+        ensure!(
+            matches!(queues, 1 | 2),
+            "routed fixture supports one or two queues"
+        );
+        let mut network = Self::create(false, queues)?;
+        let router = network.namespaces[0].clone();
+        let peer = format!("{router}-peer");
+        command("ip", &["netns", "add", &peer])?;
+        network.namespaces.push(peer.clone());
+        command(
+            "ip",
+            &[
+                "-n", &router, "link", "add", "router0", "type", "veth", "peer", "name", "peer0",
+                "netns", &peer,
+            ],
+        )?;
+        for (namespace, interface, mac, address) in [
+            (
+                router.as_str(),
+                "router0",
+                "02:00:00:00:01:01",
+                "198.51.100.1/24",
+            ),
+            (
+                peer.as_str(),
+                "peer0",
+                "02:00:00:00:01:02",
+                "198.51.100.2/24",
+            ),
+        ] {
+            command(
+                "ip",
+                &[
+                    "-n",
+                    namespace,
+                    "link",
+                    "set",
+                    interface,
+                    "addrgenmode",
+                    "none",
+                    "address",
+                    mac,
+                    "up",
+                ],
+            )?;
+            disable_offloads(namespace, interface)?;
+            command(
+                "ip",
+                &["-n", namespace, "addr", "add", address, "dev", interface],
+            )?;
+        }
+        command(
+            "ip",
+            &[
+                "-n",
+                &peer,
+                "route",
+                "add",
+                "192.0.2.0/24",
+                "via",
+                "198.51.100.1",
+                "dev",
+                "peer0",
+            ],
+        )?;
+        command(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                &router,
+                "sysctl",
+                "-w",
+                "net.ipv4.ip_forward=1",
+            ],
+        )?;
+        ensure!(
+            command(
+                "ip",
+                &[
+                    "netns",
+                    "exec",
+                    &router,
+                    "sysctl",
+                    "-n",
+                    "net.ipv4.ip_forward"
+                ],
+            )?
+            .trim()
+                == "1",
+            "isolated router did not enable IPv4 forwarding"
+        );
+        network.peer = Some(peer);
+        Ok(network)
+    }
+
     pub fn capture(&self) -> &Capture {
         self.capture.as_ref().expect("TCP topology has capture")
     }
@@ -313,16 +425,17 @@ impl Network {
 
     /// Run a callback on a thread in the isolated server namespace and join it.
     pub fn run_in_server<T: Send>(&self, run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
-        let namespace = self.server.clone();
-        thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    let _entered = NamespaceGuard::enter(&namespace)?;
-                    run()
-                })
-                .join()
-                .map_err(|panic| anyhow::anyhow!("network worker panicked: {panic:?}"))?
-        })
+        run_in_namespace(&self.server, run)
+    }
+
+    /// Run a Linux peer behind the test-owned router, outside the XDP subnet.
+    pub fn run_in_peer<T: Send>(&self, run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+        run_in_namespace(
+            self.peer
+                .as_deref()
+                .context("topology has no routed peer")?,
+            run,
+        )
     }
 
     /// Run the public application runner beside a Linux peer, stopping it on peer
@@ -420,6 +533,10 @@ pub fn multi_queue_topology(test: impl FnOnce(&Network) -> Result<()>) -> Result
 
 pub fn multi_queue_tcp_topology(test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {
     with_network(Network::create(false, 2)?, test)
+}
+
+pub fn routed_tcp_topology(queues: u32, test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {
+    with_network(Network::create_routed(queues)?, test)
 }
 
 fn with_network(mut network: Network, test: impl FnOnce(&Network) -> Result<()>) -> Result<()> {

@@ -14,7 +14,9 @@
 //! dropping the sockets releases their queue resources and libxdp references.
 
 use std::{
-    io, thread,
+    io,
+    net::Ipv4Addr,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -71,7 +73,7 @@ pub struct TcpSteering {
 impl TcpSteering {
     /// Steer ARP to queue zero and each declared client source port to its owner.
     pub fn new(flows: &[(u16, usize)]) -> Result<Self> {
-        Self::install(flows, 8000, false)
+        Self::install(crate::CLIENT, flows, 8000, false)
     }
 
     /// Steer Linux-server replies to declared userspace client ports.
@@ -79,10 +81,24 @@ impl TcpSteering {
     /// Install and verify these test-owned rules before any client sends a SYN.
     /// This is explicit veth placement, not hardware RSS.
     pub fn for_active_opens(service_port: u16, flows: &[(u16, usize)]) -> Result<Self> {
-        Self::install(flows, service_port, true)
+        Self::for_active_opens_from(crate::CLIENT, service_port, flows)
     }
 
-    fn install(flows: &[(u16, usize)], service_port: u16, replies: bool) -> Result<Self> {
+    /// Match the remote TCP source address even when replies arrive via a router.
+    pub fn for_active_opens_from(
+        remote: Ipv4Addr,
+        service_port: u16,
+        flows: &[(u16, usize)],
+    ) -> Result<Self> {
+        Self::install(remote, flows, service_port, true)
+    }
+
+    fn install(
+        remote: Ipv4Addr,
+        flows: &[(u16, usize)],
+        service_port: u16,
+        replies: bool,
+    ) -> Result<Self> {
         ensure!(service_port != 0, "TCP service port must be nonzero");
         ensure!(!flows.is_empty(), "TCP steering needs declared flows");
         for (index, (port, queue)) in flows.iter().enumerate() {
@@ -113,6 +129,7 @@ impl TcpSteering {
                 "0",
             ],
         )?;
+        let source_address = format!("{remote}/32");
         for (index, (port, queue)) in flows.iter().enumerate() {
             let (source, destination) = if replies {
                 (service_port, *port)
@@ -136,7 +153,7 @@ impl TcpSteering {
                     "match",
                     "ip",
                     "src",
-                    "192.0.2.1/32",
+                    &source_address,
                     "match",
                     "ip",
                     "dst",

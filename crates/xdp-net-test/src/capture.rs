@@ -7,6 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::CString,
     io,
+    net::Ipv4Addr,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
@@ -210,7 +211,9 @@ pub fn checksum(data: &[u8]) -> u16 {
 pub struct Stats {
     pub arp_requests: u64,
     pub arp_replies: u64,
+    pub arp_targets: HashSet<Ipv4Addr>,
     pub tcp_packets: u64,
+    pub tcp_destinations: HashSet<(Ipv4Addr, [u8; 6])>,
     pub zero_windows: u64,
     pub repeated: HashMap<u16, u64>,
     seen: HashSet<(u16, u32, usize)>,
@@ -228,6 +231,10 @@ impl Stats {
             let operation = u16::from_be_bytes(frame[20..22].try_into()?);
             self.arp_requests += u64::from(operation == 1);
             self.arp_replies += u64::from(operation == 2);
+            if operation == 1 {
+                self.arp_targets
+                    .insert(Ipv4Addr::from(<[u8; 4]>::try_from(&frame[38..42])?));
+            }
             return Ok(());
         }
         if frame[12..14] != [8, 0] {
@@ -262,6 +269,10 @@ impl Stats {
             "invalid TCP header"
         );
         self.tcp_packets += 1;
+        self.tcp_destinations.insert((
+            Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20])?),
+            frame[..6].try_into()?,
+        ));
         if packet[12..16] == CLIENT.octets() && tcp[14..16] == [0, 0] {
             self.zero_windows += 1;
         }
