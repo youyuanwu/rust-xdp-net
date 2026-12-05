@@ -1,12 +1,16 @@
 use std::{
+    collections::BTreeSet,
+    future::{Future, poll_fn},
+    io::Read,
     net::{Ipv4Addr, SocketAddrV4, TcpListener as LinuxListener},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    task::Poll,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +18,7 @@ use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use smoltcp::wire::Ipv4Cidr;
 use xdp_net::{
     XdpApp, XdpMode,
-    tcp::{TcpListener, TcpOptions, TcpStream},
+    tcp::{RssConfig, TcpListener, TcpOptions, TcpStream},
 };
 use xdp_net_test::{
     CLIENT, MIB, SERVER,
@@ -130,6 +134,196 @@ fn single_queue_client() -> Result<()> {
         network
             .capture()
             .wait(|stats| stats.arp_requests > 0 && stats.tcp_packets > 0)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn rss_selected_clients_on_both_workers_follow_verified_reply_rules() -> Result<()> {
+    multi_queue_tcp_topology(|network| {
+        let key = [
+            0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3,
+            0x8f, 0xb0,
+        ];
+        let table = [1, 0, 0, 1];
+        // Independently derive TC placements with a bit-by-bit reference hash.
+        let queue = |port: u16| {
+            let mut tuple = Vec::from(CLIENT.octets());
+            tuple.extend(SERVER.octets());
+            tuple.extend(8001u16.to_be_bytes());
+            tuple.extend(port.to_be_bytes());
+            let bit = |bytes: &[u8], index: usize| (bytes[index / 8] >> (7 - index % 8)) & 1;
+            let mut hash = 0u32;
+            for index in 0..96 {
+                if bit(&tuple, index) != 0 {
+                    let mut window = 0;
+                    for offset in 0..32 {
+                        window = (window << 1) | u32::from(bit(&key, index + offset));
+                    }
+                    hash ^= window;
+                }
+            }
+            table[hash as usize & 3]
+        };
+        let flows: Vec<_> = (49152..49184)
+            .map(|port| (port, queue(port) as usize))
+            .collect();
+        for owner in [0, 1] {
+            ensure!(
+                flows.iter().filter(|(_, queue)| *queue == owner).count() >= 8,
+                "insufficient fixture ports for queue {owner}"
+            );
+        }
+        let steering = TcpSteering::for_active_opens(8001, &flows)?;
+        let listener = LinuxListener::bind((CLIENT, 8001))?;
+        listener.set_nonblocking(true)?;
+        let app = XdpApp::new("server0", ADDRESS)
+            .queues([1, 0])
+            .mode(XdpMode::Native)
+            .rss(RssConfig::from_verified_parameters(
+                key.to_vec(),
+                table.to_vec(),
+            )?);
+        network.with_app(
+            app,
+            |worker| async move {
+                // Cancel before the reactor can submit a SYN; cleanup still owns the port.
+                let mut cancelled = Box::pin(TcpStream::connect(
+                    &worker.reactor,
+                    SocketAddrV4::new(CLIENT, 8001),
+                    TcpOptions::default(),
+                ));
+                let state = poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await;
+                ensure!(
+                    state.is_pending(),
+                    "RSS connect did not enter its cancellable pending state"
+                );
+                drop(cancelled);
+                let mut tasks = tokio::task::JoinSet::new();
+                for _ in 0..4 {
+                    let reactor = worker.reactor.clone();
+                    let owner = worker.queue_id;
+                    tasks.spawn_local(async move {
+                        let mut stream = TcpStream::connect(
+                            &reactor,
+                            SocketAddrV4::new(CLIENT, 8001),
+                            TcpOptions::default(),
+                        )
+                        .await?;
+                        stream.write_all(&owner.to_be_bytes()).await?;
+                        let payload: Vec<_> = (0..MIB)
+                            .map(|offset| (offset as u8).wrapping_mul(31) ^ 0xa5)
+                            .collect();
+                        let (mut reader, mut writer) = stream.split();
+                        let send = async {
+                            writer.write_all(&payload).await?;
+                            writer.close().await?;
+                            Ok::<(), anyhow::Error>(())
+                        };
+                        let receive = async {
+                            let mut echo = Vec::new();
+                            reader.read_to_end(&mut echo).await?;
+                            ensure!(echo == payload, "RSS-selected client echo mismatch");
+                            Ok::<(), anyhow::Error>(())
+                        };
+                        tokio::try_join!(send, receive)?;
+                        Ok::<(), anyhow::Error>(())
+                    });
+                }
+                while let Some(task) = tasks.join_next().await {
+                    task??;
+                }
+                Ok(())
+            },
+            |_| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut clients = Vec::new();
+                let mut ports = BTreeSet::new();
+                while clients.len() < 8 {
+                    match listener.accept() {
+                        Ok((mut stream, address)) => {
+                            let port = address.port();
+                            ensure!(
+                                (49152..49184).contains(&port),
+                                "port outside verified fixture: {port}"
+                            );
+                            ensure!(ports.insert(port), "duplicate outbound port {port}");
+                            stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+                            let mut header = [0; 4];
+                            stream.read_exact(&mut header)?;
+                            let owner = u32::from_be_bytes(header);
+                            ensure!(
+                                owner == queue(port),
+                                "reply tuple belongs to queue {}, not {owner}",
+                                queue(port)
+                            );
+                            clients.push((stream, owner));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            ensure!(Instant::now() < deadline, "RSS client accept deadline");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                for owner in [0, 1] {
+                    ensure!(
+                        clients.iter().filter(|(_, queue)| *queue == owner).count() == 4,
+                        "missing simultaneous connections on queue {owner}"
+                    );
+                }
+                thread::scope(|scope| {
+                    let tasks: Vec<_> = clients
+                        .into_iter()
+                        .map(|(stream, _)| scope.spawn(|| peer::echo_linux_stream(stream, false)))
+                        .collect();
+                    for task in tasks {
+                        task.join().map_err(|panic| {
+                            anyhow::anyhow!("Linux RSS peer panicked: {panic:?}")
+                        })??;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                })
+            },
+        )?;
+        let packets = steering.packets()?;
+        for owner in [0, 1] {
+            ensure!(
+                flows
+                    .iter()
+                    .zip(&packets)
+                    .filter(|((_, queue), _)| *queue == owner)
+                    .map(|(_, count)| *count)
+                    .sum::<u64>()
+                    > 0,
+                "queue {owner} reply steering saw no packets"
+            );
+        }
+        ensure!(
+            multi_queue::tcp_program_id(network)?.is_none(),
+            "RSS client app left XDP attached"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn rss_query_rejects_unreported_veth_settings_without_attaching() -> Result<()> {
+    multi_queue_tcp_topology(|network| {
+        network.run_in_server(|| {
+            let error = RssConfig::query("server0")
+                .err()
+                .context("veth unexpectedly reported RSS")?;
+            ensure!(
+                error.kind() == std::io::ErrorKind::Unsupported,
+                "unexpected RSS query failure: {error}"
+            );
+            Ok(())
+        })?;
+        ensure!(
+            multi_queue::tcp_program_id(network)?.is_none(),
+            "RSS query attached XDP"
+        );
         Ok(())
     })
 }

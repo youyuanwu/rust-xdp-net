@@ -92,8 +92,17 @@ A five-second startup acknowledgment deadline bounds readiness waits.
 After shutdown, a five-second join deadline aborts rather than detaching a
 stuck worker, including one blocked by application code. Normal device release
 waits for all reactors to stop. Single-queue clients work; multi-queue active
-connects still return `Unsupported` pending port ownership/reverse steering.
+connects require an opt-in RSS placement policy and otherwise return `Unsupported`.
 The core device/reactor/TCP APIs remain usable without Tokio.
+
+### RSS-aware clients
+
+Opt-in RSS-aware allocation combines shared port reservations with reverse-tuple
+queue placement before sending a SYN. See the dedicated
+[RSS-aware TCP active-open design](docs/RSS.md) for usage, port ownership and
+cleanup, Linux query requirements, deployment safety, test evidence, and the
+F-Stack comparison. Physical-NIC reply placement still requires independent
+verification; no NIC settings are changed by the library.
 
 ## Minimal TCP echo example
 
@@ -258,7 +267,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 32 cases are defined in
+All 34 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -273,11 +282,15 @@ Rust thread inside its namespace, not as an external diagnostic process.
 The test thread enters the client namespace and restores its original
 namespace on cleanup.
 
-### General application runner: 6 cases
+### General application runner: 8 cases
 
 - Server callbacks with a completed queue-zero application while its reactor
   still serves ARP needed by queue one's exact 1 MiB echo.
 - A single-queue client callback actively connects to Linux and echoes 1 MiB.
+- Eight simultaneous RSS-selected clients, four per worker, each exchange an
+  exact 1 MiB with Linux through independently calculated, preinstalled TC reply
+  rules. Source ports are distinct and actual rule counters prove both queues.
+- A read-only RSS query rejects unreported veth settings without attaching XDP.
 - Explicit shutdown cancels pending callbacks and unjoined local tasks.
 - Startup rollback prevents every callback if the first or a later queue cannot bind.
 - Errors and panics in either callback stop all workers and retain the queue/cause.
@@ -357,8 +370,9 @@ and drains queued packets before checking for capture loss.
 
 Raw-worker controls and the narrow TCP-pause fixture remain test support; normal
 multi-queue TCP tests now exercise the public optional `XdpApp` runner.
-Multi-queue active opens are not implemented: ARP-sharing reactors explicitly
-reject `connect` until port ownership and reverse steering are supported.
+Multi-queue active opens use opt-in RSS-aware port selection, verified against
+explicit deterministic veth reply rules. Without a placement policy,
+ARP-sharing reactors still reject `connect`.
 End-to-end neighbor-expiry/control-saturation gates and physical RSS remain.
 
 ### Async TCP: 15 cases

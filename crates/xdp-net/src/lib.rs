@@ -7,6 +7,7 @@
 pub mod app;
 pub mod arp;
 mod device;
+mod interface;
 pub mod runtime;
 pub mod tcp;
 
@@ -14,9 +15,10 @@ pub mod tcp;
 pub use app::{ShutdownHandle, WorkerContext, XdpApp};
 pub use device::XdpDevice;
 
-use std::{collections::VecDeque, ffi::CString, io};
+use std::{collections::VecDeque, io};
 
 use anyhow::{Context, Result, ensure};
+use interface::{InterfaceIdentity, InterfaceQuery};
 use xsk_rs::{
     CompQueue, FillQueue, FrameDesc, RxQueue, Socket, TxQueue, Umem,
     config::{BindFlags, SocketConfig, UmemConfig, XdpFlags},
@@ -277,6 +279,7 @@ pub struct PacketSocket {
     pool: Pool,
     counters: Counters,
     stopped: bool,
+    identity: InterfaceIdentity,
 }
 
 impl PacketSocket {
@@ -293,12 +296,8 @@ impl PacketSocket {
     /// Only use dedicated interfaces. An existing attachment in the other mode
     /// is rejected; queue and mode failures never fall back to another selection.
     pub fn open_on_queue(interface: &str, queue_id: u32, mode: XdpMode) -> Result<Self> {
-        let c_name = CString::new(interface).context("invalid interface name")?;
-        // SAFETY: c_name is a valid NUL-terminated interface name.
-        let ifindex = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
-        if ifindex == 0 {
-            return Err(io::Error::last_os_error()).context("look up interface");
-        }
+        let query = InterfaceQuery::open(interface).context("look up interface")?;
+        let ifindex = query.identity.index;
         ensure!(
             program_id(ifindex, mode.other())? == 0,
             "interface {interface} already has an XDP attachment in a different mode"
@@ -341,9 +340,14 @@ impl PacketSocket {
             pool: Pool::new(umem_config.frame_size().get() as usize),
             counters: Counters::default(),
             stopped: false,
+            identity: query.identity,
         };
         socket.progress()?;
         Ok(socket)
+    }
+
+    pub(crate) fn interface_identity(&self) -> InterfaceIdentity {
+        self.identity
     }
 
     /// Copy a packet into a free TX frame and queue it for submission.

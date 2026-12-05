@@ -6,7 +6,8 @@ hyper HTTP/1.1 interoperability through tokio-util compatibility are implemented
 Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
 queue-owning workers are also implemented. Two-queue passive TCP now verifies a
 shared address/port, stable flow ownership, and bounded ARP-reply sharing.
-Multi-queue active opens and the remaining neighbor/control gates come before
+RSS-aware multi-queue active opens are implemented and verified with explicit
+veth reply steering, not physical RSS. The remaining neighbor/control gates come before
 axum, HTTP/2, and tonic; those features are not implemented yet.
 The dedicated [multi-queue design](MultiQueue.md) defines the proposed
 ownership, steering, control-plane, lifecycle, and acceptance gates.
@@ -29,8 +30,9 @@ native XDP nor AF_XDP zero-copy implies application-level zero-copy.
 
 Async userspace TCP now communicates with an ordinary
 Linux peer over isolated veths. Hyper HTTP/1.1 now works on Tokio LocalSet;
-multi-queue passive TCP now works too. The next steps are active-open steering
-and the remaining neighbor/control gates.
+multi-queue passive TCP and opt-in RSS-aware clients now work too, with
+deterministic virtual steering. The next steps are the remaining neighbor/control
+gates and physical-NIC reply-placement validation.
 Defer axum routing until those gates pass, keeping the existing single-queue
 and HTTP tests as regression gates.
 
@@ -388,9 +390,12 @@ direction and are individually capped at 1 MiB.
 Dropped streams enter bounded graceful close, while cancelled connects and
 dropped listeners abort. Closed sockets with a pending RST are retained until
 smoltcp submits the reset. A two-second close/reset deadline fails the reactor
-explicitly rather than silently losing ownership. TIME_WAIT sockets are
-reaped early, so full 2-MSL retention and refined per-connection close-timeout
-policy remain production-readiness work.
+explicitly rather than silently losing ownership. Reactor-owned port leases
+remain reserved through socket cleanup. XdpApp shares one port registry across
+workers. The dedicated [RSS-aware active-open design](RSS.md) owns the port
+reservation, hold-down, and reply-placement contracts. TIME_WAIT sockets are
+reaped early with a port reuse guard; full TIME_WAIT/2-MSL handling and refined
+per-connection close-timeout policy remain production-readiness work.
 
 The application normally drops listeners, closes/drops streams, and waits for
 zero sockets before requesting shutdown. Shutdown with live sockets or a
@@ -519,8 +524,11 @@ The detailed proposal is in [MultiQueue.md](MultiQueue.md). Its sequence is:
    bounded startup/shutdown control, pause/resume isolation, and failure cleanup.
 3. Completed for passive TCP: one smoltcp stack/reactor per worker, stable tuple
    ownership on a shared IP/port, bounded ARP-reply fan-out, pause/resume isolation,
-   and joined drain/release shutdown. ARP-sharing reactors reject active opens.
-   Next: implement verified reverse steering and nonconflicting local ports.
+   and joined drain/release shutdown. Shared outbound/listener port reservations
+   and lifecycle-owned leases are implemented. Opt-in RSS-aware active opens now
+   verify eight simultaneous Linux-peer connections through independently
+   calculated TC reply rules. Unconfigured ARP-sharing reactors still reject
+   connects; physical RSS placement remains a separate gate.
 4. Pass per-queue raw/TCP, backpressure, neighbor-expiry, failure, and cleanup
    gates against an independent Linux peer. Preserve the single-queue and
    HTTP/1.1 regression cases.
@@ -610,8 +618,11 @@ DPDK-equivalent performance from functional parity.
    queues with private UMEMs, verified steering swaps, and libxdp attachment
    reuse/teardown. Raw worker threads now also pass isolation and failure/cleanup
    gates. Worker-local passive TCP now passes shared-IP/port, flow ownership,
-   ARP-sharing, isolation, and lifecycle tests. Next: active-open steering and
-   the remaining neighbor/control gates in [MultiQueue.md](MultiQueue.md).
+   ARP-sharing, isolation, and lifecycle tests. Shared port ownership is also
+   implemented, along with opt-in RSS-aware client ports and read-only Linux
+   RSS querying. Active opens pass deterministic two-worker reply steering.
+   Next: the remaining neighbor/control gates and hardware RSS validation in
+   [MultiQueue.md](MultiQueue.md).
 7. After multi-queue acceptance passes: axum routing, followed by HTTP/2 and
    tonic integrations with explicit local-executor compatibility checks.
 8. Dedicated-NIC operation, hardware RSS validation, and measured performance

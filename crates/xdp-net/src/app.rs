@@ -26,6 +26,7 @@ use crate::{
     POOL_SIZE, XdpDevice, XdpMode,
     arp::ArpFanout,
     runtime::{Reactor, ReactorHandle},
+    tcp::{PortRegistry, RssConfig},
 };
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -93,6 +94,7 @@ pub struct XdpApp {
     queues: Vec<u32>,
     mode: XdpMode,
     shutdown: ShutdownHandle,
+    rss: Option<RssConfig>,
 }
 
 impl XdpApp {
@@ -103,6 +105,7 @@ impl XdpApp {
             queues: vec![0],
             mode: XdpMode::Generic,
             shutdown: ShutdownHandle::default(),
+            rss: None,
         }
     }
 
@@ -120,6 +123,15 @@ impl XdpApp {
         self.shutdown.clone()
     }
 
+    /// Enable RSS-aware client ports for externally verified receive placement.
+    ///
+    /// Prefer `RssConfig::query` on a dedicated NIC. All table queues must have a
+    /// worker; no NIC settings are changed. Defaults retain the active-open guard.
+    pub fn rss(mut self, rss: RssConfig) -> Self {
+        self.rss = Some(rss);
+        self
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(!self.queues.is_empty(), "at least one queue is required");
         ensure!(
@@ -131,6 +143,13 @@ impl XdpApp {
                 !self.queues[..index].contains(queue),
                 "duplicate queue {queue}"
             );
+        }
+        if let Some(rss) = &self.rss {
+            rss.validate_queues(&self.queues)?;
+            let identity = crate::interface::InterfaceQuery::open(&self.interface)?.identity;
+            for queue in &self.queues {
+                rss.validate_worker(identity, *queue)?;
+            }
         }
         let address = self.address.address();
         ensure!(
@@ -158,7 +177,7 @@ impl XdpApp {
     /// tasks are dropped and workers joined in either case.
     ///
     /// Use a dedicated interface, never the host uplink. No gateway is configured.
-    /// Multi-queue active connects remain unsupported. A worker that cannot start
+    /// Multi-queue active connects require opt-in verified RSS placement. A worker that cannot start
     /// has a five-second readiness deadline. After shutdown is requested, a
     /// five-second join deadline aborts the process rather than detaching a live
     /// AF_XDP owner, including when user code blocks a worker indefinitely.
@@ -188,6 +207,7 @@ impl XdpApp {
             completed: AtomicUsize::new(0),
             drained: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
+            ports: PortRegistry::default(),
         };
         thread::scope(|scope| {
             let mut workers = Vec::new();
@@ -265,6 +285,7 @@ struct Group {
     completed: AtomicUsize,
     drained: AtomicUsize,
     failed: AtomicBool,
+    ports: PortRegistry,
 }
 
 fn interface_mac(interface: &str) -> Result<EthernetAddress> {
@@ -347,7 +368,10 @@ where
                     .push(app.address.into())
                     .expect("one address fits");
             });
-            let reactor = Reactor::new(device, interface);
+            let mut reactor = Reactor::new_with_ports(device, interface, group.ports.clone());
+            if let Some(rss) = &app.rss {
+                reactor = reactor.with_rss(rss.clone())?;
+            }
             let handle = reactor.handle();
             let context = WorkerContext {
                 queue_id: queue,

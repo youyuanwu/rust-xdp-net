@@ -257,7 +257,9 @@ evidence. The strict failure policy needs explicit redesign before claiming
 production overload resilience.
 
 ARP sharing does not solve active-open TCP ownership: ARP-sharing reactors
-currently reject `connect` with `Unsupported` until nonconflicting local ports
-and verified reverse-flow steering are implemented. IPv6 neighbor discovery,
+reject `connect` with `Unsupported` unless an RSS placement policy is explicitly
+configured. Shared port reservations and RSS-aware reply placement are now
+implemented, with deterministic veth active-open evidence rather than physical
+RSS validation; see [RSS.md](RSS.md). IPv6 neighbor discovery,
 general multicast/control distribution, VLAN parsing, and hardware performance
 are outside this prototype.

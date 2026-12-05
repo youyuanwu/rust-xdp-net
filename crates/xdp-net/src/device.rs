@@ -60,6 +60,14 @@ impl XdpDevice {
         self.fanout.is_some()
     }
 
+    pub(crate) fn queue_id(&self) -> u32 {
+        self.queue_id
+    }
+
+    pub(crate) fn interface_identity(&self) -> crate::interface::InterfaceIdentity {
+        self.socket.interface_identity()
+    }
+
     /// Drive queues and surface any error encountered by smoltcp's infallible traits.
     pub fn progress(&mut self) -> Result<()> {
         self.copied_this_round = 0;
