@@ -86,11 +86,22 @@ impl PortRegistry {
     }
 
     pub(crate) fn connect(&self, queue: u32) -> io::Result<Rc<PortLease>> {
+        self.connect_matching(queue, |_| true)
+    }
+
+    pub(crate) fn connect_matching(
+        &self,
+        queue: u32,
+        mut eligible: impl FnMut(u16) -> bool,
+    ) -> io::Result<Rc<PortLease>> {
         let mut registry = self.inner.lock().expect("TCP port registry mutex poisoned");
         let now = Instant::now();
         for _ in FIRST_EPHEMERAL..=u16::MAX {
             let port = registry.next_port;
             registry.next_port = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL);
+            if !eligible(port) {
+                continue;
+            }
             registry.expire(port, now);
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 registry.reservations.entry(port)
@@ -105,7 +116,7 @@ impl PortRegistry {
         }
         Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
-            "no ephemeral TCP port available in the worker group",
+            format!("no eligible ephemeral TCP port available for queue {queue}"),
         ))
     }
 
@@ -228,6 +239,32 @@ mod tests {
         let port = released.port();
         drop(released);
         assert_eq!(ports.connect(2).unwrap().port(), port);
+    }
+
+    #[test]
+    fn eligible_ports_still_exclude_listeners_and_other_connections() {
+        let ports = PortRegistry::default();
+        let listener = ports.listen(0, FIRST_EPHEMERAL).unwrap();
+        let first = ports
+            .connect_matching(7, |port| port <= FIRST_EPHEMERAL + 1)
+            .unwrap();
+        assert_eq!(first.port(), FIRST_EPHEMERAL + 1);
+        assert_eq!(
+            ports
+                .connect_matching(2, |port| port <= FIRST_EPHEMERAL + 1)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+        drop(listener);
+        assert_eq!(
+            ports
+                .connect_matching(2, |port| port <= FIRST_EPHEMERAL + 1)
+                .unwrap()
+                .port(),
+            FIRST_EPHEMERAL,
+        );
     }
 
     #[test]

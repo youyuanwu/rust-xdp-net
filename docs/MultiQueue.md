@@ -2,8 +2,9 @@
 
 Status: partially implemented. Explicit queue/mode selection, isolated two-queue
 raw delivery, and queue-owning test workers are complete. Worker-local passive
-TCP and bounded ARP-reply fan-out are implemented and tested. Active-open
-steering and the remaining end-to-end neighbor/control gates come before axum,
+TCP, bounded ARP-reply fan-out, and opt-in RSS-aware client ports are implemented.
+Active opens pass deterministic two-worker reply steering, not physical RSS.
+The remaining end-to-end neighbor/control gates come before axum,
 HTTP/2, or tonic.
 See [Design.md](Design.md) for the overall roadmap.
 
@@ -46,9 +47,19 @@ verify:
   learning/expiry/re-learning with controlled time, and explicit full/disconnected
   ARP inbox errors.
 
-This establishes deterministic virtual steering, worker-local passive TCP,
+The [application cases](../crates/xdp-net-test/tests/networking/app.rs) additionally
+verify eight simultaneous outbound connections, four per worker, each exchanging
+exactly 1 MiB with Linux. An independent bit-by-bit reference hash determines
+fixed TC reply rules installed/read back before SYNs. The allocator uses a
+non-round-robin table, respects unique source ports, and both queues' rule
+counters show actual traffic. An RSS query rejects unreported veth settings
+without attaching XDP. Unit tests cover published hash vectors, eligibility and
+occupancy, no eligible port, unsupported hash/transform settings, and cancellation
+with reservation retention until cleanup.
+
+This establishes deterministic virtual steering, worker-local passive/active TCP,
 ARP sharing, and coordinated lifecycle behavior in the tested environment.
-It does not establish multi-queue active opens, end-to-end two-queue cache
+It does not establish end-to-end two-queue cache
 expiry/control saturation, physical-NIC RSS, or performance scaling.
 
 ## Goal and scope
@@ -156,8 +167,9 @@ Implemented API:
   `XdpDevice::with_arp_fanout(endpoint)` before constructing the interface/reactor.
   Queue mismatch or replacing an attached endpoint is an error.
 - ARP-sharing reactors keep passive TCP unchanged but reject `TcpStream::connect`
-  with `Unsupported` until reverse-flow steering is implemented. Shared-port
-  reservations are implemented; single-queue reactors retain connect support.
+  with `Unsupported` unless an RSS placement policy is explicitly configured.
+  Shared-port reservations and RSS-aware selection are implemented; single-queue
+  reactors retain their default connect support.
 - `tcp::PortRegistry` coordinates exclusive outbound reservations and shared
   listener ports across queue workers. `Reactor::new_with_ports` accepts a clone
   for low-level groups; `XdpApp` shares one automatically. Use one registry for
@@ -248,51 +260,16 @@ Applications run a listener/application instance on each worker.
 
 ### Active opens
 
-The [shared port registry](../crates/xdp-net/src/tcp/ports.rs) supplies
-cross-worker reservations. The multi-queue connection path needs both:
+Active opens require both nonconflicting local ports and verified reverse-tuple
+placement on the initiating worker. Shared reservations and opt-in RSS-aware
+selection are implemented, with deterministic two-worker veth evidence.
+Without a placement policy, ARP-sharing reactors still reject `connect`;
+single-queue defaults remain unchanged.
 
-1. Implemented: nonconflicting local-port ownership across workers and listeners.
-2. Pending: a verified rule that the reverse TCP tuple reaches the initiating worker.
-
-The registry is an `Arc<Mutex<...>>` shared by all XdpApp workers. The mutex is
-held only for allocation/final release, never across an await or for packet I/O.
-Outbound reservations are exclusive per local port, including across different
-remote endpoints; tuple-based reuse is intentionally not implemented. Listening
-ports can be shared by distinct queue IDs but cannot overlap outbound ports.
-Duplicate listener binds on the same queue fail, including while accepted
-connections from an earlier listener still own that port.
-
-Reactor-owned socket entries retain reference-counted leases. Listener backlog,
-replacement sockets, and accepted streams share their queue's listener lease.
-Dropping a listener or cancelling a connect does not release reservations until
-the reactor has cleaned up the corresponding sockets, including pending resets.
-Setup failures unwind unused reservations immediately. Exhaustion returns
-`AddrNotAvailable`; listener conflicts return `AddrInUse`.
-
-Early-reaped TIME_WAIT sockets retain a ten-second port hold-down matching the
-current smoltcp close delay. Reactor failure/shutdown also holds ports belonging
-to non-listening open connections before aborting them. This is a reuse guard,
-not full TIME_WAIT protocol handling or a production 2-MSL guarantee. Expired
-hold-down entries are reclaimed lazily when allocating/binding that port.
-Keep the registry alive across replacement reactors if those holds must survive.
-The registry is scoped to the application group, not other processes or the
-kernel stack; the userspace address must remain unassigned to the kernel.
-
-Preferred options, depending on the device:
-
-- RSS-aware source-port selection using the actual hash fields, key, and
-  indirection table, with those parameters kept stable.
-- Explicit receive-flow steering rules installed before sending a SYN.
-
-Disjoint port ranges alone satisfy neither arbitrary RSS ownership nor proof
-that a rule was applied. A software `hash % N` approximation is not acceptable.
-Account for cancelled connects, port exhaustion, rule-install failure, and
-rule cleanup without leaving stale ownership or claiming success.
-
-Do not add a generic steering framework before one supported mechanism is
-proved. Unsupported multi-queue active-open steering returns an explicit error;
-the milestone is incomplete until active opens work from both test workers.
-Existing single-queue `connect` behavior remains unchanged.
+The dedicated [RSS-aware TCP active-open design](RSS.md) owns usage, allocation,
+lease/hold-down lifecycle, Linux query requirements, deployment contracts, test
+evidence, limitations, and the F-Stack comparison. Physical RSS and the remaining
+neighbor/control gates are still outstanding.
 
 ## ARP and neighbor caches
 
@@ -362,8 +339,9 @@ The raw ingress/lifecycle and worker fixtures are implemented. They create a
 two-queue veth pair inside one isolated namespace and send from a Linux
 AF_PACKET socket. Tests either poll both AF_XDP sockets on the test thread or
 use a distinct owning thread per queue. The two-namespace TCP topology and
-worker-local stack setup are also implemented for passive opens; active-open
-steering and end-to-end expiry/saturation cases remain proposed.
+worker-local stack setup are also implemented for passive opens. Active opens
+use explicit reply rules and RSS-aware port selection; physical RSS placement
+and end-to-end expiry/saturation cases remain separate gates.
 
 The current helper contract is:
 
@@ -659,17 +637,17 @@ turning the integration suite into an unbounded sleep.
 4. Completed for passive TCP: worker-local smoltcp/reactors, bounded ARP-reply
    fan-out, stable shared-address/port flow ownership, pause/resume isolation,
    startup/error/panic cleanup, and a group drain/release barrier.
-   Next: implement a supported active-open steering mechanism with
-   nonconflicting local ports.
-5. Complete active-open, end-to-end neighbor expiry, and control-saturation
-   gates above. Only then resume
+   Shared port reservations and opt-in RSS-aware active opens now pass eight
+   simultaneous Linux-peer connections with deterministic reverse steering.
+5. Complete the remaining active-open failure-under-traffic, end-to-end neighbor
+   expiry, and control-saturation gates above. Only then resume
    axum, HTTP/2, and tonic integration.
 6. Separately validate native-NIC RSS and benchmark scaling. Report throughput,
    latency, CPU including idle use, memory, and drops against a matched
    single-queue/kernel baseline.
 
-Remaining implementation questions include a supported reverse-steering
-mechanism for active opens and full end-to-end neighbor/control overload gates.
+Remaining questions include physical RSS validation, active-open failure under
+traffic, and full end-to-end neighbor/control overload gates.
 Production readiness/map-publication ownership still needs review beyond the
 fixture's clients-after-readiness ordering. Do not paper over these with fallback behavior or
 add unrelated abstractions to anticipate them.

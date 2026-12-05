@@ -18,7 +18,7 @@ use smoltcp::{
 };
 
 use crate::tcp::{
-    PortRegistry,
+    PortRegistry, RssConfig,
     ports::{PortLease, REUSE_DELAY},
 };
 use crate::{Counters, FrameCounts, POOL_SIZE, RING_SIZE, XdpDevice, arp::ArpStats};
@@ -39,6 +39,7 @@ pub(crate) struct Shared {
     pub(crate) queue_id: u32,
     pub(crate) port_leases: HashMap<SocketHandle, Rc<PortLease>>,
     pub(crate) active_open_supported: bool,
+    pub(crate) rss: Option<RssConfig>,
     orphans: Vec<Orphan>,
     failure: Option<String>,
     shutdown: bool,
@@ -61,6 +62,7 @@ impl Shared {
             queue_id,
             port_leases: HashMap::new(),
             active_open_supported: true,
+            rss: None,
             orphans: Vec::new(),
             failure: None,
             shutdown: false,
@@ -244,6 +246,28 @@ impl Reactor {
 
     pub fn handle(&self) -> ReactorHandle {
         self.handle.clone()
+    }
+
+    /// Opt in to RSS-aware client ports using verified reply-placement parameters.
+    ///
+    /// Queried settings are re-read in their original namespace before each
+    /// connect; that namespace and interface index must match this device.
+    /// The deployment must keep RSS and overriding flow rules stable throughout
+    /// connection lifetimes. This method does not install or modify NIC settings.
+    /// Configure once, before creating TCP sockets through the reactor handle.
+    pub fn with_rss(self, rss: RssConfig) -> io::Result<Self> {
+        let device = self.device.as_ref().expect("reactor owns its device");
+        rss.validate_worker(device.interface_identity(), device.queue_id())?;
+        let mut shared = self.handle.shared.borrow_mut();
+        if shared.rss.is_some() || shared.sockets.iter().next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configure RSS once, before creating any TCP sockets",
+            ));
+        }
+        shared.rss = Some(rss);
+        drop(shared);
+        Ok(self)
     }
 
     fn tick(&mut self) -> Result<()> {
