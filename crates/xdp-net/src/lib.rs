@@ -6,6 +6,8 @@
 #[cfg(feature = "tokio")]
 pub mod app;
 pub mod arp;
+#[cfg(feature = "tokio")]
+pub mod bridge;
 mod device;
 mod interface;
 mod ports;

@@ -264,6 +264,20 @@ be established before calling this TCP scaling.
   in their test module; helper functions are reserved for reused setup.
   Test helpers have no standalone CLI wrappers or stdin/stdout control path.
 - Keep reusable packet I/O in `xdp-net` and add the smoltcp adapter there.
+- The optional Tokio TCP/UDP bridge lives in `xdp-net`, keeps native sockets on
+  their workers, and exposes bounded `Send` relay handles. Worker callbacks own
+  command/listener/relay tasks; normal TCP port/RSS policy remains in the backend.
+  TCP flush/half-close delegates to the native stream, and failure notification
+  interrupts blocked relays without treating worker loss as EOF. The core has
+  no mandatory Tokio or bridge dependency.
+  Native accept errors, including OOM, terminate the bridge listener across all
+  workers without automatically retrying; delivered streams remain independent.
+  Reset/endpoint loss during handoff is a connection-specific accept error and
+  does not stop the worker or listener.
+  The shared `XdpBridge` registry/worker loop exposes bounded async `Send + Sync`
+  UDP handles. UDP sends acknowledge native enqueue; receive overflow is counted
+  without blocking native TX. Fixed-peer clients retain native filtering and
+  UDP RSS; ordinary multi-queue binds remain unsupported.
 - Use xsk-rs rather than adding a new bindgen/sys crate. It already provides
   resource lifetimes, memory mapping, configuration, queue operations, and
   frame access.
