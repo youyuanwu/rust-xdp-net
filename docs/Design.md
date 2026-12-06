@@ -2,8 +2,8 @@
 
 Status: owned packet queues, sustained raw-I/O verification, smoltcp TCP/IP,
 a cooperative reactor with thread-local futures-io TCP and async IPv4 UDP, and
-HTTP/1.1 and single-queue axum interoperability through published `http-local`
-are implemented.
+HTTP/1.1, HTTP/2, and single-queue axum through the separate `xdp-net-http`
+crate and published `http-local` are implemented.
 Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
 queue-owning workers are also implemented. Two-queue passive TCP now verifies a
 shared address/port, stable flow ownership, and bounded ARP-reply sharing.
@@ -14,7 +14,7 @@ querying, peer-filtered receive, and two-worker routed/on-link acceptance.
 RSS-aware multi-queue active opens are implemented and verified with explicit
 veth reply steering, not physical RSS. Remaining control/failure gates and
 multi-queue framework acceptance are separate from the single-queue axum proof.
-HTTP/2 and tonic networking acceptance are not implemented yet.
+Pooling, tonic, and multi-queue framework acceptance remain follow-up work.
 The dedicated [multi-queue design](MultiQueue.md) defines the proposed
 ownership, steering, control-plane, lifecycle, and acceptance gates.
 
@@ -26,7 +26,7 @@ Build an AF_XDP-backed Rust networking library with capabilities similar to
 - A userspace TCP/IP stack using smoltcp.
 - Async TCP listeners and streams.
 - Integration with Tokio, hyper, axum, and tonic.
-- Multi-queue, queue-per-worker TCP scaling before further framework integration.
+- Multi-queue, queue-per-worker TCP scaling with independent framework acceptance.
 - Async IPv4 UDP, opt-in multi-queue fixed-port servers, and fixed-peer
   RSS-aware clients; arbitrary-peer multi-queue clients remain separate.
 
@@ -36,7 +36,7 @@ copy mode also copies packet data between kernel buffers and UMEM. Neither
 native XDP nor AF_XDP zero-copy implies application-level zero-copy.
 
 Async userspace TCP now communicates with an ordinary
-Linux peer over isolated veths. HTTP/1.1 and axum now work on Tokio LocalSet;
+Linux peer over isolated veths. HTTP/1.1, HTTP/2, and axum now work on Tokio LocalSet;
 multi-queue passive TCP and opt-in RSS-aware clients now work too, with
 deterministic virtual steering. The next steps are the remaining control/failure
 gates and physical-NIC reply-placement validation.
@@ -111,7 +111,8 @@ to Tokio read/write traits, preserving partial I/O, acknowledgment flushes,
 and write-half shutdown. The core library has no mandatory Tokio dependency or
 custom Tokio I/O implementation. The optional `tokio` feature provides a general
 [`XdpApp` runner](../crates/xdp-net/src/app.rs), not a different socket API. The
-[HTTP helpers](../crates/xdp-net-test/src/http.rs) use published `http-local`
+[HTTP helpers](../crates/xdp-net-test/src/http.rs) use the public
+[`xdp-net-http`](../crates/xdp-net-http) adapters over published `http-local`
 with native futures-I/O streams, the reactor, and connection tasks on one LocalSet:
 
 - Multiple requests on one persistent connection, including empty and exact
@@ -124,16 +125,25 @@ with native futures-I/O streams, the reactor, and connection tasks on one LocalS
   bodies, captured backpressure, and client write-half FIN. An independent HTTP
   shutdown signal starts draining while a handler is blocked; the exact response
   completes and native sockets are reclaimed before the XdpApp callback returns.
+- Native HTTP/1.1 client connections and one-shot requests, with independent
+  Linux validation of path/query, Host, body framing, exact bytes, and pressure.
+- Native HTTP/2 multiplexing with streaming `!Send` request bodies to a Linux
+  Hyper server. A third cancelled stream is observed without disrupting the
+  two successful requests.
+- Axum HTTP/2 streaming responses to an independent Linux Hyper client.
+  Two requests must reach the service before either completes, proving actual
+  concurrent streams on one TCP connection.
 
-The client uses ordinary Linux TCP sockets and validates HTTP status, framing,
-and response bytes independently of hyper. The existing timer-fairness and
+HTTP/1.1 server peers use ordinary Linux TCP sockets and validate status,
+framing, and response bytes independently of Hyper. HTTP/2 peers use standard
+Tokio TCP and Hyper without the local adapters. The existing timer-fairness and
 ownership gates cover the two plain HTTP scenarios. The axum case retains the
 socket/frame ownership gates through XdpApp. `http-local` owns local connection
 tasks and joins them on graceful shutdown; connection errors are logged and
 isolated, while accept errors and task panics stop the server.
 
 These are functional tests, not evidence of physical-NIC native-XDP operation,
-zero-copy, low idle CPU consumption, HTTP/2, multi-queue framework compatibility, or
+zero-copy, low idle CPU consumption, multi-queue framework compatibility, or
 performance parity.
 
 The [multi-queue raw cases](../crates/xdp-net-test/tests/networking/multi_queue.rs)
@@ -422,8 +432,9 @@ Cancelled accept/read/write operations do not transfer additional data or
 connections. Cancelled connects become aborted, reactor-owned closing sockets.
 Applications adapt these streams with `tokio_util::compat::FuturesAsyncReadCompatExt`;
 the wrapper's `poll_shutdown` delegates to the same write-half-close operation.
-Published `http-local` adapts native streams internally for HTTP/1.1 and axum on
-a LocalSet. HTTP/2 and tonic networking acceptance remain future work.
+The separate `xdp-net-http` crate adapts native listeners and dialing to published
+`http-local` for HTTP/1.1, HTTP/2 and optional axum on a LocalSet. Native TCP
+options and automatic RSS/port allocation are unchanged. Tonic remains future work.
 
 The reactor caps the socket set at 128 entries, including listener backlog,
 active streams, and closing sockets. An accept reserves its replacement
@@ -585,7 +596,7 @@ The dedicated document owns the detailed acceptance criteria and unresolved
 device/dependency questions. Virtual queue tests do not establish physical-NIC
 RSS behavior or performance gains.
 
-### 6. Framework integration (after multi-queue)
+### 6. Framework integration
 
 Add gates in increasing dependency order:
 
@@ -593,11 +604,14 @@ Add gates in increasing dependency order:
 2. Completed for one queue: axum routing, persistent requests, backpressure,
    half-close, and graceful HTTP drain before XdpApp completion. Multi-queue
    axum and concurrent axum requests remain follow-up acceptance.
-3. HTTP/2 persistent and multiplexed requests.
+3. Completed for one queue: HTTP/2 native clients and axum servers, multiplexed
+   streaming bodies, cancellation of an individual stream, and socket/frame
+   cleanup against independent Linux peers. `xdp-net-http` exposes public
+   HTTP/1.1/HTTP/2 client and server APIs with runnable examples.
 4. tonic unary and streaming gRPC.
 
 Check exact bodies, large bodies, backpressure, cancellation, and graceful
-shutdown. Add client adapters, TLS, arbitrary-peer UDP clients, QUIC, and HTTP/3 as separate follow-up
+shutdown. Add pooling, TLS, arbitrary-peer UDP clients, QUIC, and HTTP/3 as separate follow-up
 features, not prerequisites for the initial TCP milestone.
 
 Single-queue UDP now uses the existing smoltcp interface/reactor, dynamic ARP,
@@ -688,9 +702,10 @@ DPDK-equivalent performance from functional parity.
    RSS querying. Active opens pass deterministic two-worker reply steering.
    Next: the remaining control/failure gates and hardware RSS validation in
    [MultiQueue.md](MultiQueue.md).
-7. Completed for one queue: axum routing and graceful drain via `http-local`.
-   After multi-queue acceptance passes: multi-queue axum, followed by HTTP/2 and
-   tonic networking tests with explicit local-executor compatibility checks.
+7. Completed for one queue: public HTTP/1.1/HTTP/2 clients, axum routing,
+   streaming bodies, cancellation, and graceful drain through `xdp-net-http`.
+   Pooling and tonic are follow-up work; multi-queue framework acceptance remains
+   independent of these single-queue protocol proofs.
 8. Dedicated-NIC operation, hardware RSS validation, and measured performance
    scaling; an approved device may be needed earlier if virtual devices cannot
    exercise the multi-queue acceptance tests.

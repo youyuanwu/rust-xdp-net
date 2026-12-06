@@ -2,13 +2,14 @@
 
 Linux AF_XDP packet I/O and thread-local async TCP/UDP using
 [xsk-rs](https://github.com/DouglasGray/xsk-rs), libxdp, and smoltcp.
-Tokio LocalSet, HTTP/1.1, and single-queue axum interoperability through
+Tokio LocalSet, HTTP/1.1, HTTP/2, and single-queue axum interoperability through
+[`xdp-net-http`](crates/xdp-net-http) and published
 [http-local](https://crates.io/crates/http-local) are verified.
 Two-queue raw delivery and worker-local passive TCP are verified, including
 shared-IP/port flow ownership and bounded ARP-reply sharing.
 Opt-in two-queue UDP servers verify the same worker/ARP infrastructure with
 fixed service ports and explicit flow steering.
-Multi-queue framework acceptance, HTTP/2, and tonic remain follow-up work.
+Multi-queue framework acceptance, pooling, and tonic remain follow-up work.
 See the [design](docs/Design.md) for the architecture and the dedicated
 [multi-queue design](docs/MultiQueue.md) for the next milestone.
 The [ARP design](docs/ARP.md) describes bounded reply sharing and neighbor-cache
@@ -19,7 +20,8 @@ ownership.
 | Crate | Purpose |
 | --- | --- |
 | `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP/UDP, optional Tokio application runner |
-| `xdp-net-test` | Test-support library plus raw, TCP, UDP, HTTP/1.1, and axum integration tests |
+| `xdp-net-http` | Worker-local HTTP/1.1 and HTTP/2 clients/servers, optional axum adapters |
+| `xdp-net-test` | Test-support library plus raw, TCP, UDP, HTTP/1.1, HTTP/2, and axum integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
 Integration tests run Rust code in-process with typed readiness/shutdown
@@ -594,7 +596,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 63 cases are defined in
+All 66 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -839,9 +841,10 @@ The futures-io TCP sockets run alongside their reactor on Tokio LocalSet:
 - TCP progress during unrelated ingress, with a Tokio heartbeat that must
   progress without any observed scheduling gap reaching 500 ms.
 
-### HTTP/1.1 and axum: 3 cases
+### HTTP/1.1, HTTP/2, and axum: 6 cases
 
-A published `http-local` server runs on the same LocalSet as the reactor. The independent
+The public `xdp-net-http` APIs delegate to published `http-local` on the reactor's
+LocalSet. For HTTP/1.1 server tests, the independent
 Linux client uses standard-library TCP sockets and checks HTTP framing,
 status, and exact response bodies:
 
@@ -855,10 +858,20 @@ status, and exact response bodies:
   captured backpressure. A separate HTTP shutdown signal arrives while its
   handler is waiting; the server must drain the exact response and reclaim its
   native sockets before the XdpApp callback returns.
+- A native HTTP/1.1 client makes persistent and one-shot requests to a
+  standard-library Linux server. The peer verifies exact path/query, Host,
+  framing, and empty/1 MiB bodies; receive pressure is captured. Unsupported
+  HTTPS and invalid TCP options fail explicitly without allocating sockets.
+- A native HTTP/2 client sends two concurrent streaming `!Send` bodies over one
+  connection to an independent Linux Hyper server. A barrier requires both
+  requests to arrive before either response completes. Cancelling a third
+  in-flight stream is observed by the Linux server without stopping other streams.
+- An axum HTTP/2 server streams two exact responses to an independent Linux
+  Hyper client over one connection, then drains and reclaims native sockets.
 
-The two plain HTTP cases retain the async heartbeat. All three verify zero
-remaining sockets and final frame ownership. They do not establish HTTP/2,
-multi-queue axum, or tonic support.
+The two original plain HTTP cases retain the async heartbeat. All six verify zero
+remaining sockets and final frame ownership. They do not establish multi-queue
+framework support, TLS, pooling, or tonic.
 
 The [Rust capture helper](crates/xdp-net-test/src/capture.rs) checks
 Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
@@ -927,27 +940,48 @@ Tokio read/write traits without changing thread-local ownership.
 Tokio `shutdown()` delegates to futures-io `close()`, preserving write-half-close
 semantics.
 
-For HTTP/1.1 and axum, the application can depend on published `http-local`:
+### HTTP application APIs
+
+The separate `xdp-net-http` crate provides thin native TCP adapters over published
+`http-local`. It has no bridge, resolver, TLS, pooling, redirects, or retries.
+Its default feature is `http1`; `http2` adds prior-knowledge cleartext HTTP/2
+clients and automatic HTTP/1.1/HTTP/2 servers. `axum` adds Router serving and
+includes `http1`, but does not implicitly enable HTTP/2.
+
+From this checkout:
 
 ```toml
-http-local = { version = "0.2.0", features = ["axum"] }
+xdp-net-http = { path = "crates/xdp-net-http", features = ["http2", "axum"] }
 axum = { version = "0.8", default-features = false }
 ```
 
-Pass native streams directly; no bridge or explicit compatibility wrapper is
-needed. Turn a native listener into a stream of connection results and serve
-inside the worker's existing LocalSet:
+`XdpHttpClient::new(reactor)` defaults to HTTP/1.1 and native `TcpOptions`.
+`with_config` selects TCP options and `HttpVersion`. `connect(SocketAddrV4)`
+returns a persistent `http_local::Connection`; its owned response futures allow
+HTTP/2 multiplexing. `request(Request)` dials an absolute URI with a literal
+IPv4 host and cleartext `http`, defaulting to port 80. HTTP/1 inserts a missing
+Host and sends path/query. HTTPS, DNS names, IPv6, user information, and zero or
+invalid ports are rejected before native socket allocation. Dialing preserves
+the native ephemeral-port/RSS allocator. TCP timeout settings are native stack
+settings, not an added HTTP handshake/request deadline.
+
+Free functions `http1_connect` and feature-gated `http2_connect` are also
+available. `Connection`, `ResponseFuture`, `HttpVersion`, and server/error types
+are reused rather than duplicating the protocol layer.
+
+Native streams need no bridge or explicit compatibility wrapper. Serve inside
+the worker's existing LocalSet:
 
 ```rust
-let incoming = futures_util::stream::try_unfold(listener, |mut listener| async move {
-    let stream = listener.accept().await?;
-    Ok::<_, std::io::Error>(Some((stream, listener)))
-});
-http_local::axum::serve(incoming, router)
+xdp_net_http::axum::serve(listener, router)
     .http1_half_close(true)
     .with_graceful_shutdown(http_shutdown)
     .await?;
 ```
+
+`serve(listener, service)` supports cloneable Tower services. `incoming(listener)`
+adapts a native listener, while `serve_incoming` supports caller-supplied incoming
+streams. Accept errors are terminal, without automatic native OOM retries.
 
 `http1_half_close(true)` preserves responses after a client's write-half FIN.
 `http-local` owns and joins connection tasks; accept errors and task panics are
@@ -955,8 +989,26 @@ terminal, while individual HTTP connection errors are logged and isolated.
 There is no default HTTP drain timeout. For graceful XdpApp completion, use a
 separate HTTP shutdown signal, await HTTP drain and native socket cleanup, then
 return the worker callback. Requesting XdpApp shutdown instead cancels callbacks.
-HTTP dependencies remain in the application/test layer, not the core `xdp-net`
-dependency graph. HTTP/2 and tonic networking acceptance remain future work.
+HTTP dependencies remain in `xdp-net-http`, not the core `xdp-net` dependency
+graph. Clients and native servers remain worker-local, including when
+`http-local` has been built with HTTP/2 by another dependency; the client's
+`http2` feature must be enabled to select that protocol.
+
+Runnable examples (build as the normal user; run the resulting executable with
+privileges only on a dedicated test interface):
+
+```bash
+cargo build -p xdp-net-http --examples --features http2,axum --locked --jobs 1
+sudo -A target/debug/examples/http_client server0 http://192.0.2.1:8001/
+sudo -A target/debug/examples/http_client server0 http://192.0.2.1:8001/ --protocol http2
+sudo -A target/debug/examples/axum_server server0 --port 8000
+```
+
+The [client](crates/xdp-net-http/examples/http_client.rs) caps response collection
+at 1 MiB. The [axum server](crates/xdp-net-http/examples/axum_server.rs) caps request
+bodies at 1 MiB; Ctrl+C signals HTTP drain rather than cancelling XdpApp.
+Both wait for native socket cleanup before callback completion. HTTP/2 is
+cleartext only; pooling and tonic are separate follow-up work.
 
 Writes preserve partial-I/O semantics. `flush()` waits for acknowledgment;
 `close()` flushes then issues write-half FIN while retaining the readable

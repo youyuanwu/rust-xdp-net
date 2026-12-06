@@ -7,8 +7,8 @@ Explicit fixed-port UDP servers also use these workers and ARP endpoints.
 Fixed-peer UDP clients now have their own RSS policy and shared UDP reservations.
 Active opens pass deterministic two-worker reply steering, not physical RSS.
 The remaining active-open failure and readiness gates come before multi-queue
-framework acceptance. Single-queue axum through `http-local` is verified
-separately; HTTP/2 and tonic networking acceptance remain future work.
+framework acceptance. Single-queue HTTP/1.1, HTTP/2 and axum through the separate
+`xdp-net-http` crate are verified independently; tonic remains future work.
 See [Design.md](Design.md) for the overall roadmap.
 
 ## Current evidence
@@ -728,7 +728,8 @@ turning the integration suite into an unbounded sleep.
    simultaneous Linux-peer connections with deterministic reverse steering.
 5. Fatal producer/consumer ARP disconnection now passes with live TCP/UDP flows.
    Complete active-open failure-under-traffic and readiness/map-publication gates
-   before multi-queue axum, HTTP/2, and tonic acceptance.
+   before multi-queue framework acceptance. Single-queue HTTP/1.1, HTTP/2 and
+   axum proofs do not replace those ownership gates.
 6. Separately validate native-NIC RSS and benchmark scaling. Report throughput,
    latency, CPU including idle use, memory, and drops against a matched
    single-queue/kernel baseline.

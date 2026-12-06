@@ -14,7 +14,6 @@ anyhow.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
-http-local = { workspace = true, features = ["axum"] }
 hyper.workspace = true
 libc.workspace = true
 nix.workspace = true
@@ -24,9 +23,13 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util.workspace = true
 tower.workspace = true
 xdp-net = { workspace = true, features = ["tokio"] }
+xdp-net-http = { workspace = true, features = ["http2", "axum"] }
 
 [dev-dependencies]
 axum.workspace = true
+hyper = { workspace = true, features = ["client", "http2"] }
+hyper-util.workspace = true
+tokio = { workspace = true, features = ["net"] }
 
 [[test]]
 name = "networking"
