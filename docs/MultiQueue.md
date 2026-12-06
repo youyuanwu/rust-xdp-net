@@ -106,12 +106,17 @@ Not included: shared UMEM, connection migration, dynamic worker resizing, CPU af
 hardware offloads, arbitrary-peer UDP clients, or zero-copy. Multi-queue correctness is not a
 performance claim.
 
-An optional [Tokio TCP bridge](../crates/xdp-net/src/bridge.rs) exposes channel/
+An optional [Tokio TCP/UDP bridge](../crates/xdp-net/src/bridge.rs) exposes channel/
 byte-buffer-backed `Send` stream handles to external runtimes. Real sockets and
 UMEM remain queue-local. Services bind on every selected worker; clients still
 use native RSS-aware source ports. This is a copying compatibility path, not
 connection migration or cross-queue packet forwarding. See the
 [bridge usage and bounds](../README.md#tcp-bridge-for-external-runtimes).
+The shared control handle also offers single-queue UDP binds and fixed-peer
+clients with native UDP-specific RSS selection. UDP receive overflow is counted
+at the bridge, and peer metadata/filtering and datagram boundaries are preserved.
+Ordinary multi-queue binds remain guarded; no merged UDP server or reply-routing
+token is added. See [UDP bridge semantics](../README.md#udp-bridge-for-external-runtimes).
 
 ### Opt-in UDP service contract
 

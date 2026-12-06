@@ -1,6 +1,6 @@
-//! Bounded TCP relays from worker-local sockets to other Tokio/OS threads.
+//! Bounded TCP/UDP relays from worker-local sockets to other Tokio/OS threads.
 //!
-//! Run [`TcpBridge::run`] as each configured worker's application callback.
+//! Run [`XdpBridge::run`] as each configured worker's application callback.
 //! Streams are `Send` and implement futures-I/O; use `.compat()` for Tokio I/O.
 //! Native sockets, port allocation, RSS selection and packet ownership stay on
 //! their original worker. This is a copying compatibility layer, not migration.
@@ -30,6 +30,9 @@ use crate::{
     tcp::{TcpListener, TcpOptions, TcpStream},
 };
 
+mod udp;
+pub use udp::{BridgeUdpSocket, BridgeUdpStats};
+
 const CHANNEL_CAPACITY: usize = 16;
 const BUFFER_SIZE: usize = 16 * 1024;
 const CHUNK_SIZE: usize = 4096;
@@ -54,7 +57,7 @@ impl Failure {
 }
 
 fn disconnected() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "TCP bridge worker stopped")
+    io::Error::new(io::ErrorKind::BrokenPipe, "XDP bridge worker stopped")
 }
 
 #[derive(Clone)]
@@ -75,17 +78,20 @@ struct Shared {
     next: AtomicUsize,
 }
 
-/// A cloneable `Send + Sync` TCP control handle for a fixed worker set.
+/// A cloneable `Send + Sync` TCP/UDP control handle for a fixed worker set.
 ///
 /// Configure the same queue IDs as XdpApp. Commands wait for all workers to
 /// register, and failure of any registered worker permanently closes the bridge.
 /// A multi-queue listener binds on every worker, not a round-robin subset.
 #[derive(Clone)]
-pub struct TcpBridge {
+pub struct XdpBridge {
     shared: Arc<Shared>,
 }
 
-impl TcpBridge {
+/// Compatibility name for the original TCP bridge control handle.
+pub type TcpBridge = XdpBridge;
+
+impl XdpBridge {
     pub fn new(queues: impl IntoIterator<Item = u32>) -> io::Result<Self> {
         let queues: Vec<_> = queues.into_iter().collect();
         if queues.is_empty()
@@ -132,6 +138,12 @@ impl TcpBridge {
         Ok(registry.workers.clone())
     }
 
+    async fn select_worker(&self) -> io::Result<Worker> {
+        let mut workers = self.workers().await?;
+        let index = self.shared.next.fetch_add(1, Ordering::Relaxed) % workers.len();
+        Ok(workers.swap_remove(index))
+    }
+
     /// Dial on a selected worker using native TCP options and RSS port selection.
     ///
     /// Cancellation aborts an in-progress handshake. Multi-queue connects still
@@ -141,13 +153,57 @@ impl TcpBridge {
         remote: SocketAddrV4,
         options: TcpOptions,
     ) -> io::Result<BridgeTcpStream> {
-        let workers = self.workers().await?;
-        let index = self.shared.next.fetch_add(1, Ordering::Relaxed) % workers.len();
+        let worker = self.select_worker().await?;
         let (reply, result) = oneshot::channel();
-        workers[index]
+        worker
             .commands
             .send(Command::Connect {
                 remote,
+                options,
+                reply,
+            })
+            .await
+            .map_err(|_| disconnected())?;
+        result.await.map_err(|_| disconnected())?
+    }
+
+    /// Bind UDP on a selected worker, using the native bind policy.
+    ///
+    /// Ordinary binds require a single-queue stack; configuring UDP RSS does
+    /// not enable arbitrary-peer multi-queue binds. No server steering is added.
+    pub async fn bind_udp(
+        &self,
+        port: u16,
+        options: crate::udp::UdpOptions,
+    ) -> io::Result<BridgeUdpSocket> {
+        self.udp_socket(port, None, options).await
+    }
+
+    /// Allocate an ephemeral UDP socket associated with one fixed peer.
+    ///
+    /// Multi-queue clients require XdpApp's separate UDP RSS policy. Peer
+    /// filtering and source-port selection remain in the native socket.
+    pub async fn connect_udp(
+        &self,
+        peer: SocketAddrV4,
+        options: crate::udp::UdpOptions,
+    ) -> io::Result<BridgeUdpSocket> {
+        self.udp_socket(0, Some(peer), options).await
+    }
+
+    async fn udp_socket(
+        &self,
+        port: u16,
+        peer: Option<SocketAddrV4>,
+        options: crate::udp::UdpOptions,
+    ) -> io::Result<BridgeUdpSocket> {
+        let worker = self.select_worker().await?;
+        let (reply, result) = oneshot::channel();
+        worker
+            .commands
+            .send(Command::Udp {
+                port,
+                peer,
                 options,
                 reply,
             })
@@ -237,7 +293,7 @@ impl TcpBridge {
                 error = worker.reactor.failed() => return Err(error.into()),
                 result = tasks.join_next(), if !tasks.is_empty() => {
                     result.expect("nonempty bridge task set")
-                        .map_err(|error| anyhow::anyhow!("TCP bridge task failed: {error}"))?;
+                        .map_err(|error| anyhow::anyhow!("XDP bridge task failed: {error}"))?;
                 }
                 Some(Accepted { stream, destination, mut stop }) = incoming.recv() => {
                     let result = stream_pair(stream, worker.queue_id, worker.reactor.clone());
@@ -320,6 +376,21 @@ impl TcpBridge {
                             Err(error) => { let _ = reply.send(Err(error)); }
                         }
                     }
+                    Command::Udp { port, peer, options, reply } => {
+                        if reply.is_closed() { continue; }
+                        let socket = match peer {
+                            Some(peer) => crate::udp::UdpSocket::connect(&worker.reactor, peer, options),
+                            None => crate::udp::UdpSocket::bind(&worker.reactor, port, options),
+                        };
+                        match socket.and_then(|socket| udp::pair(
+                            socket, worker.queue_id, peer, options, worker.reactor.clone(),
+                        )) {
+                            Ok((handle, relay)) => {
+                                if reply.send(Ok(handle)).is_ok() { tasks.spawn_local(relay); }
+                            }
+                            Err(error) => { let _ = reply.send(Err(error)); }
+                        }
+                    }
                 },
             }
         }
@@ -340,6 +411,12 @@ impl Drop for Registration {
 }
 
 enum Command {
+    Udp {
+        port: u16,
+        peer: Option<SocketAddrV4>,
+        options: crate::udp::UdpOptions,
+        reply: oneshot::Sender<io::Result<BridgeUdpSocket>>,
+    },
     Connect {
         remote: SocketAddrV4,
         options: TcpOptions,
@@ -739,6 +816,226 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
     use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_send_waits_for_native_capacity_and_cancelled_send_is_not_enqueued() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut network = Network::new(0, crate::tcp::PortRegistry::default());
+                let options = crate::udp::UdpOptions {
+                    tx_packets: 1,
+                    ..crate::udp::UdpOptions::default()
+                };
+                let native = crate::udp::UdpSocket::bind(&network.reactor, 9000, options).unwrap();
+                let (socket, relay) =
+                    udp::pair(native, 0, None, options, network.reactor.clone()).unwrap();
+                let task = tokio::task::spawn_local(relay);
+                let mut peer =
+                    crate::udp::UdpSocket::bind(&network.reactor, 9001, options).unwrap();
+                let remote = peer.local_addr().unwrap();
+                peer.try_send_to(b"warmup", socket.local_addr()).unwrap();
+                for _ in 0..4 {
+                    network.tick();
+                    tokio::task::yield_now().await;
+                }
+                socket.recv_from(&mut [0; 6]).await.unwrap();
+                peer.try_send_to(b"incoming", socket.local_addr()).unwrap();
+                network.tick();
+                assert_eq!(socket.send_to(&[], remote).await.unwrap(), 0);
+                let mut pending = Box::pin(socket.send_to(b"cancelled", remote));
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(pending.as_mut().poll(&mut cx).is_pending());
+                tokio::task::yield_now().await;
+                assert!(pending.as_mut().poll(&mut cx).is_pending());
+                {
+                    let mut shared = network.reactor.shared.borrow_mut();
+                    let crate::runtime::Shared {
+                        interface, sockets, ..
+                    } = &mut *shared;
+                    interface.poll_ingress_single(
+                        smoltcp::time::Instant::from_millis(network.millis + 1),
+                        &mut network.device,
+                        sockets,
+                    );
+                }
+                let mut incoming = [0; 8];
+                assert_eq!(socket.recv_from(&mut incoming).await.unwrap().0, 8);
+                assert_eq!(&incoming, b"incoming");
+                assert!(
+                    pending.as_mut().poll(&mut cx).is_pending(),
+                    "RX must progress while native TX is full"
+                );
+                drop(pending);
+                for _ in 0..4 {
+                    network.tick();
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(peer.try_recv_from(&mut []).unwrap().0, 0);
+                assert_eq!(
+                    peer.try_recv_from(&mut [0; 32]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert_eq!(socket.send_to(b"valid", remote).await.unwrap(), 5);
+                for _ in 0..4 {
+                    network.tick();
+                    tokio::task::yield_now().await;
+                }
+                let mut bytes = [0; 5];
+                assert_eq!(peer.try_recv_from(&mut bytes).unwrap().0, 5);
+                assert_eq!(&bytes, b"valid");
+                let invalid = SocketAddrV4::new(*remote.ip(), 0);
+                assert_eq!(
+                    socket.send_to(b"x", invalid).await.unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(
+                    socket
+                        .send_to(&vec![0; crate::udp::MAX_DATAGRAM_SIZE + 1], remote)
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                drop(socket);
+                task.await.unwrap();
+                assert_eq!(network.reactor.socket_count(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_receive_counts_bridge_overflow_preserves_metadata_and_consumes_truncation() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut network = Network::new(0, crate::tcp::PortRegistry::default());
+                let options = crate::udp::UdpOptions::default();
+                let native = crate::udp::UdpSocket::bind(&network.reactor, 9000, options).unwrap();
+                let (socket, relay) =
+                    udp::pair(native, 0, None, options, network.reactor.clone()).unwrap();
+                let task = tokio::task::spawn_local(relay);
+                let mut peer =
+                    crate::udp::UdpSocket::bind(&network.reactor, 9001, options).unwrap();
+                for index in 0..CHANNEL_CAPACITY + 2 {
+                    peer.try_send_to(&[index as u8; 2], socket.local_addr())
+                        .unwrap();
+                    for _ in 0..4 {
+                        network.tick();
+                        tokio::task::yield_now().await;
+                    }
+                }
+                assert_eq!(socket.statistics().rx_dropped, 2);
+                assert_eq!(
+                    socket.recv_from(&mut [0; 1]).await.unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                for index in 1..CHANNEL_CAPACITY {
+                    let mut bytes = [0; 2];
+                    let (length, metadata) = socket.recv_from_with_meta(&mut bytes).await.unwrap();
+                    assert_eq!(length, 2);
+                    assert_eq!(bytes, [index as u8; 2]);
+                    assert_eq!(metadata.endpoint.port, 9001);
+                    assert_eq!(
+                        metadata.local_address,
+                        Some((*socket.local_addr().ip()).into())
+                    );
+                }
+                let mut bytes = [0; 1];
+                let mut pending = Box::pin(socket.recv_from(&mut bytes));
+                assert!(
+                    pending
+                        .as_mut()
+                        .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                        .is_pending()
+                );
+                drop(pending);
+                peer.try_send_to(&[], socket.local_addr()).unwrap();
+                for _ in 0..4 {
+                    network.tick();
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    socket.recv_from(&mut []).await.unwrap(),
+                    (0, peer.local_addr().unwrap())
+                );
+                drop(socket);
+                task.await.unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_bridge_guards_filters_fixed_peers_and_wakes_concurrent_receives_on_failure() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut network = Network::new(0, crate::tcp::PortRegistry::default());
+                let bridge = XdpBridge::new([0]).unwrap();
+                let workers = bridge.clone();
+                let context = network.context(0);
+                let worker = tokio::task::spawn_local(async move { workers.run(context).await });
+                bridge.wait_ready().await.unwrap();
+                let options = crate::udp::UdpOptions::default();
+                network.reactor.shared.borrow_mut().udp_supported = false;
+                let remote = SocketAddrV4::new("192.0.2.2".parse().unwrap(), 9001);
+                assert_eq!(
+                    bridge.bind_udp(9000, options).await.err().unwrap().kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert_eq!(
+                    bridge
+                        .connect_udp(remote, options)
+                        .await
+                        .err()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::Unsupported
+                );
+                assert_eq!(network.reactor.socket_count(), 0);
+                network.reactor.shared.borrow_mut().udp_supported = true;
+                let socket = Arc::new(bridge.connect_udp(remote, options).await.unwrap());
+                let mut peer =
+                    crate::udp::UdpSocket::bind(&network.reactor, 9001, options).unwrap();
+                let mut foreign =
+                    crate::udp::UdpSocket::bind(&network.reactor, 9002, options).unwrap();
+                assert_eq!(
+                    socket
+                        .send_to(b"wrong", foreign.local_addr().unwrap())
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                foreign
+                    .try_send_to(b"foreign", socket.local_addr())
+                    .unwrap();
+                peer.try_send_to(b"y", socket.local_addr()).unwrap();
+                for _ in 0..4 {
+                    network.tick();
+                    tokio::task::yield_now().await;
+                }
+                let mut byte = [0; 1];
+                assert_eq!(socket.recv(&mut byte).await.unwrap(), 1);
+                assert_eq!(&byte, b"y");
+                let mut receives = Vec::new();
+                for _ in 0..2 {
+                    let socket = socket.clone();
+                    receives.push(tokio::spawn(async move { socket.recv(&mut [0; 1]).await }));
+                }
+                tokio::task::yield_now().await;
+                network
+                    .reactor
+                    .shared
+                    .borrow_mut()
+                    .fail("UDP bridge failure".into());
+                for receive in receives {
+                    assert_eq!(
+                        receive.await.unwrap().unwrap_err().kind(),
+                        io::ErrorKind::BrokenPipe
+                    );
+                }
+                assert!(worker.await.unwrap().is_err());
+            })
+            .await;
+    }
 
     struct Network {
         reactor: crate::runtime::ReactorHandle,
