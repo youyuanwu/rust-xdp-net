@@ -195,14 +195,14 @@ fn axum_routes_keep_alive_half_close_and_graceful_drain() -> Result<()> {
     })
 }
 
-fn payload(length: usize) -> Bytes {
+pub(super) fn payload(length: usize) -> Bytes {
     (0..length)
         .map(|offset| (offset as u8).wrapping_mul(31) ^ 0xa5)
         .collect::<Vec<_>>()
         .into()
 }
 
-async fn response_bytes<B>(response: Response<B>) -> Result<Bytes>
+pub(super) async fn response_bytes<B>(response: Response<B>) -> Result<Bytes>
 where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: Into<xdp_net_http::BoxError>,
@@ -601,7 +601,10 @@ fn peer_port<B>(response: &Response<B>) -> Result<u16> {
         .parse()?)
 }
 
-async fn wait_sockets(reactor: &xdp_net::runtime::ReactorHandle, expected: usize) -> Result<()> {
+pub(super) async fn wait_sockets(
+    reactor: &xdp_net::runtime::ReactorHandle,
+    expected: usize,
+) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(3), async {
         while reactor.socket_count() != expected {
             tokio::task::yield_now().await;

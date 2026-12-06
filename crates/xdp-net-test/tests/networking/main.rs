@@ -4,6 +4,7 @@ mod async_tcp;
 mod bridge;
 mod harness;
 mod http;
+mod http_tls;
 mod multi_queue;
 mod raw;
 mod udp;

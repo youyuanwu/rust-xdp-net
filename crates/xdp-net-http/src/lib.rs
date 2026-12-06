@@ -2,11 +2,17 @@
 //!
 //! Run clients and servers on the owning worker's Tokio LocalSet, alongside its
 //! reactor. Protocol handling and connection task ownership belong to
-//! [`http_local`]; no bridge, DNS resolver or TLS transport is added.
+//! [`http_local`]. Clients/pools accept caller-supplied [`Transport`] connectors;
+//! servers accept caller-supplied incoming I/O. TLS, resolution and routing policy
+//! belong to those transports, not HTTP. Native TCP constructors are conveniences.
 //!
 //! HTTP/1.1 is enabled by default. `http2` adds cleartext HTTP/2 clients and
 //! automatic HTTP/1.1/HTTP/2 serving. `axum` adds a native-listener Router adapter.
 //! HTTP dependencies remain separate from the core `xdp-net` crate.
+//! `openssl` adds standalone verified TLS transports and concurrent server
+//! handshake helpers using tokio-openssl. Pass those explicitly to the ordinary
+//! HTTP APIs, or provide your own TLS transport. There is no default TLS handshake
+//! timeout; cancel the owning future to stop a handshake.
 //!
 //! Stop HTTP with a separate graceful-shutdown signal, consume/drop response
 //! bodies, and await native socket cleanup before returning an XdpApp callback.
@@ -21,10 +27,12 @@ pub use http_local::{BoxError, LocalExecutor};
 mod client;
 #[cfg(feature = "http1")]
 mod pool;
+#[cfg(feature = "openssl")]
+pub mod tls;
 #[cfg(feature = "http2")]
 pub use client::http2_connect;
 #[cfg(feature = "http1")]
-pub use client::{ClientConfig, Error, XdpHttpClient, http1_connect};
+pub use client::{ClientConfig, Error, TcpConnector, Transport, XdpHttpClient, http1_connect};
 #[cfg(feature = "http1")]
 pub use pool::{ConnectionPool, PoolConfig, PooledBody};
 
@@ -79,5 +87,10 @@ pub mod axum {
         router: Router,
     ) -> Serve<'static, impl Stream<Item = io::Result<TcpStream>>, Router> {
         super::serve(listener, router)
+    }
+
+    /// Serve caller-supplied connected I/O, including custom TLS transports.
+    pub fn serve_incoming<'a, I>(incoming: I, router: Router) -> Serve<'a, I, Router> {
+        http_local::axum::serve(incoming, router)
     }
 }

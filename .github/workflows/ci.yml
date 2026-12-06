@@ -38,7 +38,7 @@ jobs:
         run: |
           sudo -A apt-get update
           sudo -A apt-get install --no-install-recommends -y \
-            build-essential pkg-config clang libclang-dev libelf-dev zlib1g-dev \
+            build-essential pkg-config clang libclang-dev libelf-dev zlib1g-dev libssl-dev \
             iproute2 ethtool
 
       - uses: taiki-e/install-action@v2
@@ -56,6 +56,7 @@ jobs:
           cargo check -p xdp-net-http --no-default-features --locked
           cargo clippy -p xdp-net-http --all-targets --no-default-features --features http1 --locked -- -D warnings
           cargo clippy -p xdp-net-http --all-targets --no-default-features --features axum --locked -- -D warnings
+          cargo clippy -p xdp-net-http --all-targets --no-default-features --features openssl --locked -- -D warnings
 
       - name: Run unprivileged tests
         run: cargo test --workspace --locked
@@ -63,7 +64,7 @@ jobs:
       - name: Check API documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p xdp-net -p xdp-net-http --no-deps --features xdp-net/tokio,xdp-net-http/http2,xdp-net-http/axum --locked
+        run: cargo doc -p xdp-net -p xdp-net-http --no-deps --features xdp-net/tokio,xdp-net-http/http2,xdp-net-http/axum,xdp-net-http/openssl --locked
 
       - name: Build networking test archive without privileges
         run: cargo run -p xtask --locked -- archive
