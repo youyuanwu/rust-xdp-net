@@ -52,6 +52,8 @@ pub(crate) struct Shared {
     arp_endpoint_disconnect: Option<bool>,
     orphans: Vec<Orphan>,
     failure: Option<String>,
+    #[cfg(feature = "tokio")]
+    failure_signal: tokio::sync::watch::Sender<Option<String>>,
     shutdown: bool,
     stopped: bool,
     statistics: ReactorStats,
@@ -99,6 +101,8 @@ impl Shared {
             arp_endpoint_disconnect: None,
             orphans: Vec::new(),
             failure: None,
+            #[cfg(feature = "tokio")]
+            failure_signal: tokio::sync::watch::channel(None).0,
             shutdown: false,
             stopped: false,
             statistics: ReactorStats::default(),
@@ -148,6 +152,8 @@ impl Shared {
 
     pub(crate) fn fail(&mut self, message: String) {
         if self.failure.is_none() {
+            #[cfg(feature = "tokio")]
+            self.failure_signal.send_replace(Some(message.clone()));
             self.failure = Some(message);
             for (handle, socket) in self.sockets.iter_mut() {
                 match socket {
@@ -261,6 +267,19 @@ pub struct ReactorHandle {
 }
 
 impl ReactorHandle {
+    #[cfg(feature = "tokio")]
+    pub(crate) async fn failed(&self) -> io::Error {
+        let mut receiver = self.shared.borrow().failure_signal.subscribe();
+        let message = receiver
+            .wait_for(|message| message.is_some())
+            .await
+            .expect("reactor handle retains a failure sender")
+            .as_ref()
+            .expect("failure is set")
+            .clone();
+        io::Error::new(io::ErrorKind::BrokenPipe, message)
+    }
+
     pub fn statistics(&self) -> ReactorStats {
         self.shared.borrow().statistics
     }
