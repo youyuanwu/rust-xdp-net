@@ -1141,6 +1141,9 @@ dependencies = [
  "signal-hook",
  "smoltcp",
  "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
  "tracing-subscriber",
  "xdp-net",
 ]

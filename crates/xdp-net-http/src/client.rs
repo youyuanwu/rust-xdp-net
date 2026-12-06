@@ -1,7 +1,11 @@
 use std::{io, net::SocketAddrV4};
 
 use bytes::Bytes;
-use hyper::{Request, Response, Uri, body::Incoming};
+use hyper::{
+    Request, Response, Uri,
+    body::Incoming,
+    header::{HOST, HeaderValue},
+};
 use xdp_net::{
     runtime::ReactorHandle,
     tcp::{TcpOptions, TcpStream},
@@ -35,7 +39,7 @@ impl Default for ClientConfig {
 /// is native `TcpOptions`, not an additional HTTP handshake or request deadline.
 pub struct XdpHttpClient {
     reactor: ReactorHandle,
-    config: ClientConfig,
+    pub(crate) config: ClientConfig,
 }
 
 impl XdpHttpClient {
@@ -67,26 +71,22 @@ impl XdpHttpClient {
     /// Port 80 is the default. Hostnames, IPv6, HTTPS, user information and zero
     /// ports are rejected before native socket allocation. HTTP/1 supplies a
     /// missing Host header and sends only path/query on the wire.
-    pub async fn request<B>(&self, request: Request<B>) -> Result<Response<Incoming>, Error>
+    pub async fn request<B>(&self, mut request: Request<B>) -> Result<Response<Incoming>, Error>
     where
         B: hyper::body::Body<Data = Bytes> + 'static,
         B::Error: Into<BoxError>,
     {
+        self.check_protocol()?;
+        let remote = prepare_request(&mut request, self.config.http_version)?;
+        let mut connection = self.connect(remote).await?;
+        connection.send_request(request).await.map_err(Error::Http)
+    }
+
+    pub(crate) fn check_protocol(&self) -> Result<(), Error> {
         if self.config.http_version != HttpVersion::Http1 && !cfg!(feature = "http2") {
             return Err(unsupported_protocol());
         }
-        let connector = |uri: Uri| {
-            let reactor = self.reactor.clone();
-            let options = self.config.tcp;
-            async move {
-                let remote = endpoint(&uri)?;
-                TcpStream::connect(&reactor, remote, options).await
-            }
-        };
-        http_local::Client::new(connector)
-            .http_version(self.config.http_version)
-            .request(request)
-            .await
+        Ok(())
     }
 }
 
@@ -140,6 +140,33 @@ fn endpoint(uri: &Uri) -> io::Result<SocketAddrV4> {
     };
     if remote.port() == 0 {
         return Err(invalid());
+    }
+    Ok(remote)
+}
+
+pub(crate) fn prepare_request<B>(
+    request: &mut Request<B>,
+    version: HttpVersion,
+) -> Result<SocketAddrV4, Error> {
+    let uri = request.uri().clone();
+    let authority = uri.authority().ok_or(Error::MissingAuthority)?;
+    if uri.scheme().is_none() {
+        return Err(Error::MissingAuthority);
+    }
+    if authority.as_str().contains('@') {
+        return Err(Error::UnsupportedUserInfo);
+    }
+    let remote = endpoint(&uri).map_err(Error::Connect)?;
+    if version == HttpVersion::Http1 {
+        if !request.headers().contains_key(HOST) {
+            let host = HeaderValue::from_str(authority.as_str()).map_err(Error::InvalidHost)?;
+            request.headers_mut().insert(HOST, host);
+        }
+        *request.uri_mut() = uri
+            .path_and_query()
+            .cloned()
+            .map(Uri::from)
+            .unwrap_or_else(|| Uri::from_static("/"));
     }
     Ok(remote)
 }

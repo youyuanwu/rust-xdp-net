@@ -8,7 +8,7 @@ publish = false
 
 [features]
 default = ["http1"]
-http1 = ["dep:xdp-net", "http-local/http1"]
+http1 = ["dep:xdp-net", "dep:tokio", "dep:tracing", "http-local/http1"]
 http2 = ["http1", "http-local/http2"]
 axum = ["http1", "dep:axum", "http-local/axum"]
 
@@ -19,6 +19,8 @@ futures-core.workspace = true
 futures-util.workspace = true
 http-local = { workspace = true, default-features = false }
 hyper.workspace = true
+tokio = { workspace = true, optional = true, features = ["sync"] }
+tracing = { workspace = true, optional = true }
 xdp-net = { workspace = true, features = ["tokio"], optional = true }
 
 [dev-dependencies]
@@ -28,6 +30,8 @@ http-body-util.workspace = true
 signal-hook.workspace = true
 smoltcp.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
 tracing-subscriber.workspace = true
 
 [[example]]

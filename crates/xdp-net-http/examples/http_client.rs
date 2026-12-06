@@ -4,10 +4,10 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{Request, Uri};
+use hyper::{Request, Response, Uri};
 use smoltcp::wire::Ipv4Cidr;
 use xdp_net::XdpApp;
-use xdp_net_http::{ClientConfig, HttpVersion, XdpHttpClient};
+use xdp_net_http::{ClientConfig, ConnectionPool, HttpVersion, PoolConfig, XdpHttpClient};
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Protocol {
@@ -27,6 +27,11 @@ struct Args {
     uri: Uri,
     #[arg(long, value_enum, default_value = "http1")]
     protocol: Protocol,
+    /// Reuse worker-local connections instead of dialing each request
+    #[arg(long)]
+    pool: bool,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    requests: u32,
     #[arg(long)]
     gateway: Option<std::net::Ipv4Addr>,
 }
@@ -56,21 +61,48 @@ fn main() -> Result<()> {
                 ..ClientConfig::default()
             };
             let client = XdpHttpClient::with_config(worker.reactor.clone(), config);
-            let request = Request::get(uri).body(Empty::<Bytes>::new())?;
-            let response = client.request(request).await.context("HTTP GET")?;
-            let status = response.status();
-            let bytes = Limited::new(response.into_body(), 1024 * 1024)
-                .collect()
-                .await
-                .map_err(anyhow::Error::from_boxed)
-                .context("read HTTP response (1 MiB limit)")?
-                .to_bytes();
-            println!("{status}\n{}", String::from_utf8_lossy(&bytes));
-            ensure!(status.is_success(), "HTTP request failed: {status}");
+            let pool = if args.pool {
+                Some(ConnectionPool::with_config(
+                    worker.reactor.clone(),
+                    config,
+                    PoolConfig::default(),
+                )?)
+            } else {
+                None
+            };
+            for _ in 0..args.requests {
+                let request = Request::get(uri.clone()).body(Empty::<Bytes>::new())?;
+                if let Some(pool) = &pool {
+                    display_response(pool.request(request).await.context("pooled HTTP GET")?)
+                        .await?;
+                } else {
+                    display_response(client.request(request).await.context("HTTP GET")?).await?;
+                }
+            }
+            if let Some(pool) = pool {
+                pool.clear();
+            }
             while worker.reactor.socket_count() != 0 {
                 tokio::task::yield_now().await;
             }
             Ok(())
         }
     })
+}
+
+async fn display_response<B>(response: Response<B>) -> Result<()>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<xdp_net_http::BoxError>,
+{
+    let status = response.status();
+    let bytes = Limited::new(response.into_body(), 1024 * 1024)
+        .collect()
+        .await
+        .map_err(anyhow::Error::from_boxed)
+        .context("read HTTP response (1 MiB limit)")?
+        .to_bytes();
+    println!("{status}\n{}", String::from_utf8_lossy(&bytes));
+    ensure!(status.is_success(), "HTTP request failed: {status}");
+    Ok(())
 }

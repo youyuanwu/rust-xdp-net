@@ -14,7 +14,8 @@ querying, peer-filtered receive, and two-worker routed/on-link acceptance.
 RSS-aware multi-queue active opens are implemented and verified with explicit
 veth reply steering, not physical RSS. Remaining control/failure gates and
 multi-queue framework acceptance are separate from the single-queue axum proof.
-Pooling, tonic, and multi-queue framework acceptance remain follow-up work.
+Worker-local HTTP pooling is implemented with Hyper-util-style idle defaults.
+TLS, tonic, and multi-queue framework acceptance remain follow-up work.
 The dedicated [multi-queue design](MultiQueue.md) defines the proposed
 ownership, steering, control-plane, lifecycle, and acceptance gates.
 
@@ -610,8 +611,17 @@ Add gates in increasing dependency order:
    HTTP/1.1/HTTP/2 client and server APIs with runnable examples.
 4. tonic unary and streaming gRPC.
 
+Worker-local pooling now preserves HTTP/1 body exclusivity and HTTP/2 shared
+request/body ownership, including concurrent dial deduplication.
+These lifetimes include uploads that continue after an early response completes.
+Defaults match Hyper-util's 90-second idle timeout and unlimited idle entries per origin; there
+is no separate live/global cap or cross-origin eviction. Native socket exhaustion
+returns an error. Idle limits, disabled caching, expiry, closed-connection removal,
+native exhaustion, cancellation, and clear/drop with active bodies are verified
+against Linux peers. Native TCP timeout settings remain independent.
+
 Check exact bodies, large bodies, backpressure, cancellation, and graceful
-shutdown. Add pooling, TLS, arbitrary-peer UDP clients, QUIC, and HTTP/3 as separate follow-up
+shutdown. Add TLS, arbitrary-peer UDP clients, QUIC, and HTTP/3 as separate follow-up
 features, not prerequisites for the initial TCP milestone.
 
 Single-queue UDP now uses the existing smoltcp interface/reactor, dynamic ARP,
@@ -704,7 +714,8 @@ DPDK-equivalent performance from functional parity.
    [MultiQueue.md](MultiQueue.md).
 7. Completed for one queue: public HTTP/1.1/HTTP/2 clients, axum routing,
    streaming bodies, cancellation, and graceful drain through `xdp-net-http`.
-   Pooling and tonic are follow-up work; multi-queue framework acceptance remains
+   Worker-local pooling is also verified; TLS and tonic are follow-up work.
+   Multi-queue framework acceptance remains
    independent of these single-queue protocol proofs.
 8. Dedicated-NIC operation, hardware RSS validation, and measured performance
    scaling; an approved device may be needed earlier if virtual devices cannot
