@@ -128,7 +128,8 @@ The core device/reactor/TCP/UDP APIs remain usable without Tokio.
 The optional `tokio` feature also exposes
 [`TcpBridge`](crates/xdp-net/src/bridge.rs). Native sockets stay worker-local,
 while `BridgeTcpStream` and `BridgeTcpListener` can move to ordinary Tokio tasks
-or other OS threads. The bridge handle is cloneable and `Send + Sync`.
+or other OS threads. `XdpBridge` is the shared TCP/UDP control handle; `TcpBridge`
+remains a compatibility name. The handle is cloneable and `Send + Sync`.
 It is a copying compatibility layer, not socket/connection migration.
 
 ```rust,no_run
@@ -201,8 +202,53 @@ Setup cancellation rolls back sockets/listeners through normal native cleanup.
 
 This adds buffer copies, local relay tasks, and cross-thread synchronization.
 Prefer native sockets with `http-local` when applications can stay on workers.
-UDP bridging, Quinn adapters, native tonic transport wrappers, TLS and connection
-pooling are not included.
+Quinn adapters, native tonic transport wrappers, TLS and connection pooling are
+not included.
+
+### UDP bridge for external runtimes
+
+The same `XdpBridge` worker loop serves a DPDK-style `bind_udp(port, options)`
+factory and `Send + Sync` `BridgeUdpSocket` handles. There is no separate worker
+registry or reactor. Run XdpApp in the background, use sockets on the user's
+multithreaded runtime, then drop that runtime before stopping/joining XdpApp.
+
+```rust,ignore
+use std::sync::Arc;
+use xdp_net::{bridge::XdpBridge, udp::UdpOptions};
+
+// On the user's Tokio runtime, after starting XdpApp with bridge.run(worker):
+let socket = Arc::new(bridge.bind_udp(9000, UdpOptions::default()).await?);
+let mut buffer = [0; 1472];
+let (length, peer) = socket.recv_from(&mut buffer).await?;
+socket.send_to(&buffer[..length], peer).await?;
+```
+
+`recv_from` returns a source `SocketAddrV4`; `recv_from_with_meta` additionally
+preserves native source/local-destination metadata. Zero-length datagrams remain
+valid and a short application buffer consumes the packet with `InvalidData`.
+Async receive cancellation preserves packets not yet returned. Concurrent
+receivers serialize through an async mutex; send/receive may run concurrently.
+
+Each direction has a 16-entry bounded queue with payloads capped at the 1472-byte
+MTU, plus one pending native send and a receive scratch buffer. Senders reserve
+space before copying payloads, and async success means a full native local
+enqueue, not merely accepting a bridge command or proving network delivery.
+Cancelled sends still waiting in the relay are skipped; cancellation racing a
+worker's enqueue attempt can still send the packet and cannot retract a native
+enqueue. Native invalid-destination, MTU/TX-capacity and worker errors
+are returned explicitly. RX queue saturation drops/counts that packet and never
+blocks native TX. `statistics().rx_dropped` counts bridge-only losses, not native
+smoltcp or AF_XDP loss.
+
+`connect_udp(peer, options)` creates a fixed-peer ephemeral socket with `send`
+and `recv` conveniences. It retains native peer filtering, rejects other send
+destinations, and uses independent UDP RSS/port allocation for multi-queue clients.
+TCP RSS cannot enable UDP clients. Unlike DPDK's peer-remembering bridge mode,
+there is no mutable reconnect operation that bypasses XDP's placement policy.
+Ordinary `bind_udp` still requires a single-queue stack, even with UDP RSS.
+Merged multi-queue UDP services, try/poll APIs, flush and automatic retransmission
+are not included. Drop cancels the relay and releases the native UDP port without
+a TCP hold; pending operations report worker failure, never an empty packet.
 
 ### Single-queue UDP
 
@@ -548,7 +594,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 58 cases are defined in
+All 62 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -603,7 +649,7 @@ Connected tests also cover exact peer IP/port filtering before truncation,
 bounded-filter continuation, peer-restricted sends, destination-aware source
 selection, cross-worker exclusive UDP reservations, and TCP/UDP policy isolation.
 
-### TCP bridge: 3 cases
+### TCP/UDP bridge: 7 cases
 
 - A listener on both queues serves two simultaneous exact 1 MiB Linux flows
   through `Send` handles on an external two-thread Tokio runtime. Accepted
@@ -614,6 +660,15 @@ selection, cross-worker exclusive UDP reservations, and TCP/UDP policy isolation
 - Live traffic precedes shutdown with pending stream reads and listener accepts.
   Both report worker loss, not EOF, and the runner verifies full cleanup and no
   remaining XDP attachment.
+- Single-queue UDP request/echo preserves empty/odd/maximum datagrams, metadata,
+  and more than 1 MiB of payload on an external Tokio task. TCP/UDP bind the same
+  numeric port independently.
+- Four fixed-peer UDP clients, two per worker, exchange more than 1 MiB each
+  with on-link and routed Linux peers. Independent UDP reverse rules verify
+  port/worker ownership; capture validates gateway ARP and remote-IP/gateway-MAC
+  delivery. Ordinary multi-queue binds stay guarded.
+- Pending UDP bridge receives wake with worker failure after verified live
+  traffic, not an empty packet, and leave no socket/frame/device resources.
 
 `with_app` first launches XdpApp on a background thread. Its controller then runs
 the user's multithreaded Tokio runtime while Linux peers run on separate threads.
@@ -628,6 +683,10 @@ reactor failure with a full receive buffer, and cancelled-setup socket cleanup.
 Real native TCP reset-before-handoff tests require the same worker/listener to
 serve another connection. Socket exhaustion tests require terminal OOM on all
 listener workers after capacity is freed, while delivered streams still carry data.
+UDP unit tests cover native enqueue receipts/TX pressure, simultaneous RX progress,
+cancelled sends/receives, truncation consumption, exact bridge overflow counts,
+native metadata, fixed-peer filtering, setup guards, port release, and concurrent
+receive failure wakeups.
 
 ### General application runner: 14 cases
 
