@@ -3,7 +3,6 @@ use std::{
     collections::HashMap,
     future::poll_fn,
     io,
-    net::SocketAddrV4,
     pin::Pin,
     rc::{Rc, Weak},
     task::{Context, Poll},
@@ -12,13 +11,15 @@ use std::{
 
 use bytes::Bytes;
 use hyper::{
-    Request, Response,
+    Request, Response, Uri,
     body::{Body, Frame, Incoming, SizeHint},
 };
 use tokio::sync::{Mutex, Notify, oneshot};
 use xdp_net::runtime::ReactorHandle;
 
-use crate::{BoxError, ClientConfig, Connection, Error, HttpVersion, XdpHttpClient};
+use crate::{
+    BoxError, ClientConfig, Connection, Error, HttpVersion, TcpConnector, Transport, XdpHttpClient,
+};
 
 /// Hyper-util-style idle cache settings, not active connection limits.
 ///
@@ -51,9 +52,8 @@ impl Default for PoolConfig {
 /// connection per origin, including concurrent first requests. Idle timers
 /// never expire connections with active requests or response bodies.
 /// An early completed response does not make a still-running upload idle.
-#[derive(Clone)]
-pub struct ConnectionPool {
-    client: Rc<XdpHttpClient>,
+pub struct ConnectionPool<C = TcpConnector> {
+    client: Rc<XdpHttpClient<C>>,
     shared: Rc<Shared>,
 }
 
@@ -67,15 +67,11 @@ impl ConnectionPool {
         client: ClientConfig,
         pool: PoolConfig,
     ) -> io::Result<Self> {
-        if let Some(timeout) = pool.idle_timeout
-            && Instant::now().checked_add(timeout).is_none()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "pool idle timeout exceeds the clock range",
-            ));
-        }
-        Ok(Self::build(reactor, client, pool))
+        Self::with_transport(
+            TcpConnector::new(reactor, client.tcp),
+            client.http_version,
+            pool,
+        )
     }
 
     fn build(reactor: ReactorHandle, client: ClientConfig, pool: PoolConfig) -> Self {
@@ -84,30 +80,85 @@ impl ConnectionPool {
             shared: Shared::new(pool),
         }
     }
+}
 
+impl<C> Clone for ConnectionPool<C> {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<C> ConnectionPool<C> {
+    /// Bind a pool to one caller-supplied transport and protocol.
+    ///
+    /// Clones share that connector. Keys include scheme and authority; separate
+    /// pools do not share connections. Keep connector policy stable while
+    /// cached connections exist, or clear/create a pool when changing policy.
+    pub fn with_transport(
+        transport: C,
+        version: HttpVersion,
+        pool: PoolConfig,
+    ) -> io::Result<Self> {
+        if let Some(timeout) = pool.idle_timeout
+            && Instant::now().checked_add(timeout).is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pool idle timeout exceeds the clock range",
+            ));
+        }
+        Ok(Self {
+            client: Rc::new(XdpHttpClient::with_transport(transport, version)),
+            shared: Shared::new(pool),
+        })
+    }
+
+    /// Remove cached connections without cancelling active requests/bodies.
+    ///
+    /// Those requests, including pending dials, cannot re-enter the cache.
+    /// Clear affects all clones. Dropping the last pool clone has the same
+    /// lifetime behavior; transport cleanup remains asynchronous.
+    pub fn clear(&self) {
+        self.shared.clear();
+    }
+}
+
+impl<C: Transport> ConnectionPool<C> {
     /// Dispatch once, returning a body that retains the connection lease.
     ///
     /// Closed cached connections are removed before dispatch. Native allocation
     /// failures are returned immediately, without evicting other origins.
     /// Cancelling a request or dropping an incomplete body retires HTTP/1;
     /// HTTP/2 cancels only that stream. Errors after dispatch are never retried.
-    pub async fn request<B>(&self, mut request: Request<B>) -> Result<Response<PooledBody>, Error>
+    pub async fn request<B>(
+        &self,
+        mut request: Request<B>,
+    ) -> Result<Response<PooledBody>, Error<C::Error>>
     where
         B: Body<Data = Bytes> + 'static,
         B::Error: Into<BoxError>,
     {
         self.client.check_protocol()?;
-        let version = self.client.config.http_version;
-        let remote = crate::client::prepare_request(&mut request, version)?;
+        let version = self.client.http_version();
+        let uri = self.client.prepare_request(&mut request)?;
+        let remote = Uri::builder()
+            .scheme(uri.scheme().expect("validated URI scheme").clone())
+            .authority(uri.authority().expect("validated URI authority").clone())
+            .path_and_query("/")
+            .build()
+            .map_err(|error| Error::Http(http_local::Error::InvalidUri(error)))?;
         let epoch = self.shared.epoch.borrow().clone();
         loop {
             let cache = self.shared.enabled() && Rc::ptr_eq(&epoch, &self.shared.epoch.borrow());
             let (lease, reused) =
-                if let Some(entry) = cache.then(|| self.shared.pick(remote, version)).flatten() {
+                if let Some(entry) = cache.then(|| self.shared.pick(&remote, version)).flatten() {
                     (Lease::new(&self.shared, entry), true)
                 } else {
                     let connecting = if cache && version != HttpVersion::Http1 {
-                        match self.shared.begin_connect(remote) {
+                        match self.shared.begin_connect(&remote) {
                             Connecting::Wait(notify) => {
                                 notify.notified().await;
                                 continue;
@@ -117,8 +168,8 @@ impl ConnectionPool {
                     } else {
                         None
                     };
-                    let connection = self.client.connect(remote).await?;
-                    let entry = self.shared.insert(remote, connection, &epoch);
+                    let connection = self.client.connect_uri(uri.clone()).await?;
+                    let entry = self.shared.insert(remote.clone(), connection, &epoch);
                     let lease = Lease::new(&self.shared, entry);
                     drop(connecting);
                     (lease, false)
@@ -144,15 +195,6 @@ impl ConnectionPool {
             let response = response.await.map_err(Error::Http)?;
             return Ok(response.map(|inner| PooledBody::new(inner, lease)));
         }
-    }
-
-    /// Remove cached connections without cancelling active requests/bodies.
-    ///
-    /// Those requests, including pending dials, cannot re-enter the cache.
-    /// Clear affects all clones. Dropping the last pool clone has the same
-    /// lifetime behavior; native TCP cleanup remains asynchronous.
-    pub fn clear(&self) {
-        self.shared.clear();
     }
 }
 
@@ -276,7 +318,7 @@ struct UploadActivity {
 }
 
 struct Entry {
-    remote: SocketAddrV4,
+    remote: Uri,
     version: HttpVersion,
     connection: Mutex<Option<Connection>>,
     active: Cell<usize>,
@@ -299,8 +341,8 @@ impl Entry {
 
 struct Shared {
     config: PoolConfig,
-    entries: RefCell<HashMap<SocketAddrV4, Vec<Rc<Entry>>>>,
-    connecting: RefCell<HashMap<SocketAddrV4, Rc<Notify>>>,
+    entries: RefCell<HashMap<Uri, Vec<Rc<Entry>>>>,
+    connecting: RefCell<HashMap<Uri, Rc<Notify>>>,
     epoch: RefCell<Rc<()>>,
     reaper: RefCell<Option<oneshot::Sender<()>>>,
 }
@@ -320,26 +362,21 @@ impl Shared {
         self.config.max_idle_per_host > 0
     }
 
-    fn pick(&self, remote: SocketAddrV4, version: HttpVersion) -> Option<Rc<Entry>> {
+    fn pick(&self, remote: &Uri, version: HttpVersion) -> Option<Rc<Entry>> {
         self.prune();
         self.entries
             .borrow()
-            .get(&remote)?
+            .get(remote)?
             .iter()
             .filter(|entry| version != HttpVersion::Http1 || entry.active.get() == 0)
             .max_by_key(|entry| entry.idle_since.get())
             .cloned()
     }
 
-    fn insert(
-        self: &Rc<Self>,
-        remote: SocketAddrV4,
-        connection: Connection,
-        epoch: &Rc<()>,
-    ) -> Rc<Entry> {
+    fn insert(self: &Rc<Self>, remote: Uri, connection: Connection, epoch: &Rc<()>) -> Rc<Entry> {
         let cached = self.enabled() && Rc::ptr_eq(epoch, &self.epoch.borrow());
         let entry = Rc::new(Entry {
-            remote,
+            remote: remote.clone(),
             version: connection.version(),
             connection: Mutex::new(Some(connection)),
             active: Cell::new(0),
@@ -426,7 +463,7 @@ impl Shared {
                             .map(|connection| connection.poll_ready(&mut cx))
                         {
                             Some(Poll::Ready(Err(error))) => {
-                                failures.push((entry.remote, error));
+                                failures.push((entry.remote.clone(), error));
                                 true
                             }
                             None => true,
@@ -478,16 +515,18 @@ impl Shared {
         });
     }
 
-    fn begin_connect(self: &Rc<Self>, remote: SocketAddrV4) -> Connecting {
-        let waiting = self.connecting.borrow().get(&remote).cloned();
+    fn begin_connect(self: &Rc<Self>, remote: &Uri) -> Connecting {
+        let waiting = self.connecting.borrow().get(remote).cloned();
         if let Some(notify) = waiting {
             return Connecting::Wait(notify);
         }
         let notify = Rc::new(Notify::new());
-        self.connecting.borrow_mut().insert(remote, notify.clone());
+        self.connecting
+            .borrow_mut()
+            .insert(remote.clone(), notify.clone());
         Connecting::Owner(ConnectGuard {
             shared: Rc::downgrade(self),
-            remote,
+            remote: remote.clone(),
             notify,
         })
     }
@@ -500,7 +539,7 @@ enum Connecting {
 
 struct ConnectGuard {
     shared: Weak<Shared>,
-    remote: SocketAddrV4,
+    remote: Uri,
     notify: Rc<Notify>,
 }
 
@@ -574,7 +613,11 @@ mod tests {
         let connection = Connection::http1(client.compat()).await.unwrap();
         let epoch = shared.epoch.borrow().clone();
         (
-            shared.insert("192.0.2.1:8001".parse().unwrap(), connection, &epoch),
+            shared.insert(
+                "http://192.0.2.1:8001/".parse().unwrap(),
+                connection,
+                &epoch,
+            ),
             server,
         )
     }
@@ -616,7 +659,7 @@ mod tests {
                 first_body.collect().await.unwrap();
                 assert!(!first.cached.get());
                 assert!(Rc::ptr_eq(
-                    &shared.pick(second.remote, HttpVersion::Http1).unwrap(),
+                    &shared.pick(&second.remote, HttpVersion::Http1).unwrap(),
                     &second
                 ));
                 shared.clear();
@@ -639,7 +682,7 @@ mod tests {
                         .collect()
                         .await
                         .unwrap();
-                    assert!(shared.pick(entry.remote, HttpVersion::Http1).is_none());
+                    assert!(shared.pick(&entry.remote, HttpVersion::Http1).is_none());
                     server.await.unwrap().unwrap();
                 }
             })
@@ -659,7 +702,7 @@ mod tests {
                 tokio::task::yield_now().await;
                 drop(body);
                 assert!(!entry.cached.get());
-                assert!(shared.pick(entry.remote, HttpVersion::Http1).is_none());
+                assert!(shared.pick(&entry.remote, HttpVersion::Http1).is_none());
                 server.await.unwrap().unwrap();
             })
             .await;
@@ -693,11 +736,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_connect_owner_wakes_waiters_and_releases_the_origin() {
         let shared = Shared::new(PoolConfig::default());
-        let remote = "192.0.2.1:8001".parse().unwrap();
-        let Connecting::Owner(owner) = shared.begin_connect(remote) else {
+        let remote = "http://192.0.2.1:8001/".parse().unwrap();
+        let Connecting::Owner(owner) = shared.begin_connect(&remote) else {
             panic!("first checkout must own the dial");
         };
-        let Connecting::Wait(waiter) = shared.begin_connect(remote) else {
+        let Connecting::Wait(waiter) = shared.begin_connect(&remote) else {
             panic!("second checkout must share the dial");
         };
         let notified = waiter.notified();
@@ -705,6 +748,79 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
             .unwrap();
-        assert!(matches!(shared.begin_connect(remote), Connecting::Owner(_)));
+        assert!(matches!(
+            shared.begin_connect(&remote),
+            Connecting::Owner(_)
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn caller_transport_pools_by_scheme_and_authority_not_path() {
+        LocalSet::new()
+            .run_until(async {
+                let connections = Rc::new(Cell::new(0));
+                let tasks = Rc::new(RefCell::new(Vec::new()));
+                let (count, servers) = (connections.clone(), tasks.clone());
+                let transport = move |uri: Uri, version| {
+                    let (count, servers) = (count.clone(), servers.clone());
+                    async move {
+                        // In-memory I/O deliberately models both origins without TLS.
+                        // Transport, not HTTP, chooses how each scheme is implemented.
+                        assert_eq!(version, HttpVersion::Http1);
+                        assert!(uri.host().unwrap().ends_with(".test"));
+                        let id = count.get() + 1;
+                        count.set(id);
+                        let (client, server) = tokio::io::duplex(1024);
+                        let expected_host = uri.authority().unwrap().as_str().to_owned();
+                        let service = tower::service_fn(move |request: Request<Incoming>| {
+                            let host = expected_host.clone();
+                            async move {
+                                assert_eq!(request.headers()["host"], host);
+                                assert!(request.uri().scheme().is_none());
+                                Ok::<_, io::Error>(Response::new(Full::new(Bytes::from(
+                                    id.to_string(),
+                                ))))
+                            }
+                        });
+                        servers.borrow_mut().push(tokio::task::spawn_local(
+                            crate::serve_connection(server.compat(), service),
+                        ));
+                        Ok::<_, io::Error>(client.compat())
+                    }
+                };
+                let pool = ConnectionPool::with_transport(
+                    transport,
+                    HttpVersion::Http1,
+                    PoolConfig::default(),
+                )
+                .unwrap();
+                for (uri, id) in [
+                    ("http://service.test/first", "1"),
+                    ("https://service.test/first", "2"),
+                    ("http://service.test/second?q=1", "1"),
+                    ("https://service.test/second", "2"),
+                    ("http://other.test/first", "3"),
+                ] {
+                    let request = Request::get(uri).body(Empty::<Bytes>::new()).unwrap();
+                    let body = pool
+                        .request(request)
+                        .await
+                        .unwrap()
+                        .into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes();
+                    assert_eq!(body, id);
+                }
+                assert_eq!(connections.get(), 3);
+                pool.clear();
+                drop(pool);
+                let tasks = std::mem::take(&mut *tasks.borrow_mut());
+                for task in tasks {
+                    task.await.unwrap().unwrap();
+                }
+            })
+            .await;
     }
 }

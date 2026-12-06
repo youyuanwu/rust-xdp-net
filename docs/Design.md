@@ -15,7 +15,9 @@ RSS-aware multi-queue active opens are implemented and verified with explicit
 veth reply steering, not physical RSS. Remaining control/failure gates and
 multi-queue framework acceptance are separate from the single-queue axum proof.
 Worker-local HTTP pooling is implemented with Hyper-util-style idle defaults.
-TLS, tonic, and multi-queue framework acceptance remain follow-up work.
+Optional OpenSSL TLS clients/servers now run on the existing worker runtimes,
+including HTTPS pooling, HTTP/2 ALPN and cancellation. Tonic and multi-queue
+framework acceptance remain follow-up work.
 The dedicated [multi-queue design](MultiQueue.md) defines the proposed
 ownership, steering, control-plane, lifecycle, and acceptance gates.
 
@@ -620,8 +622,27 @@ returns an error. Idle limits, disabled caching, expiry, closed-connection remov
 native exhaustion, cancellation, and clear/drop with active bodies are verified
 against Linux peers. Native TCP timeout settings remain independent.
 
+HTTP clients/pools now accept caller-supplied `Transport` connectors (including
+`!Send` closures/futures/errors) and connected futures-I/O. Like Hyper-util, HTTP
+does not own TLS or resolution policy. The native TCP constructors remain
+conveniences. Servers accept application-supplied incoming connection streams.
+Pool keys include scheme and authority, excluding path/query; separate pools
+retain separate connector policies.
+
+Optional tokio-openssl transport adapters preserve native ownership, verified
+certificate names/SNI, and acknowledgment-based public flush/half-close behavior.
+Applications explicitly pass `TlsTransport` into the ordinary client/pool
+constructor and `tls::incoming` into the ordinary HTTP/axum server API. There
+are no TLS fields or provider-specific branches in HTTP clients/pools.
+HTTP/2 requires `h2` ALPN without fallback. Server handshakes have a caller-selected
+nonzero concurrency bound, no default deadline, and log/isolate peer failures.
+Native accept errors remain terminal. Dropping incoming cancels pending
+handshakes during HTTP shutdown. Linux-peer gates cover certificate/name/ALPN
+rejection, HTTPS reuse, both HTTP protocols, slow/bad-peer isolation, handshake
+cancellation, actual ACK-blocked flush, and readable data after write EOF.
+
 Check exact bodies, large bodies, backpressure, cancellation, and graceful
-shutdown. Add TLS, arbitrary-peer UDP clients, QUIC, and HTTP/3 as separate follow-up
+shutdown. Add arbitrary-peer UDP clients, QUIC, and HTTP/3 as separate follow-up
 features, not prerequisites for the initial TCP milestone.
 
 Single-queue UDP now uses the existing smoltcp interface/reactor, dynamic ARP,
@@ -714,7 +735,7 @@ DPDK-equivalent performance from functional parity.
    [MultiQueue.md](MultiQueue.md).
 7. Completed for one queue: public HTTP/1.1/HTTP/2 clients, axum routing,
    streaming bodies, cancellation, and graceful drain through `xdp-net-http`.
-   Worker-local pooling is also verified; TLS and tonic are follow-up work.
+   Worker-local pooling and optional OpenSSL TLS are also verified; tonic is follow-up work.
    Multi-queue framework acceptance remains
    independent of these single-queue protocol proofs.
 8. Dedicated-NIC operation, hardware RSS validation, and measured performance

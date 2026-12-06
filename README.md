@@ -9,7 +9,8 @@ Two-queue raw delivery and worker-local passive TCP are verified, including
 shared-IP/port flow ownership and bounded ARP-reply sharing.
 Opt-in two-queue UDP servers verify the same worker/ARP infrastructure with
 fixed service ports and explicit flow steering.
-Multi-queue framework acceptance, TLS, and tonic remain follow-up work.
+Optional OpenSSL TLS clients/servers and HTTP/2 ALPN are verified.
+Multi-queue framework acceptance and tonic remain follow-up work.
 See the [design](docs/Design.md) for the architecture and the dedicated
 [multi-queue design](docs/MultiQueue.md) for the next milestone.
 The [ARP design](docs/ARP.md) describes bounded reply sharing and neighbor-cache
@@ -20,7 +21,7 @@ ownership.
 | Crate | Purpose |
 | --- | --- |
 | `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP/UDP, optional Tokio application runner |
-| `xdp-net-http` | Worker-local HTTP/1.1 and HTTP/2 clients/servers, connection pooling, optional axum adapters |
+| `xdp-net-http` | Worker-local HTTP/1.1 and HTTP/2 clients/servers, pooling, optional axum and OpenSSL TLS |
 | `xdp-net-test` | Test-support library plus raw, TCP, UDP, HTTP/1.1, HTTP/2, and axum integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
@@ -46,7 +47,7 @@ require Python or stdin/stdout control plumbing.
 - Native build dependencies. On Ubuntu/Debian:
 
   ```sh
-  sudo -A apt-get install build-essential pkg-config clang libclang-dev libelf-dev zlib1g-dev
+  sudo -A apt-get install build-essential pkg-config clang libclang-dev libelf-dev zlib1g-dev libssl-dev
   ```
 
 The crate builds vendored libxdp/libbpf; system libxdp is not required.
@@ -204,8 +205,8 @@ Setup cancellation rolls back sockets/listeners through normal native cleanup.
 
 This adds buffer copies, local relay tasks, and cross-thread synchronization.
 Prefer native sockets with `http-local` when applications can stay on workers.
-Quinn adapters, native tonic transport wrappers, and TLS are not included.
-Worker-local HTTP pooling is available separately through `xdp-net-http`.
+Quinn adapters and native tonic transport wrappers are not included.
+Worker-local HTTP pooling and OpenSSL TLS are available separately through `xdp-net-http`.
 
 ### UDP bridge for external runtimes
 
@@ -596,7 +597,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 69 cases are defined in
+All 74 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -841,7 +842,7 @@ The futures-io TCP sockets run alongside their reactor on Tokio LocalSet:
 - TCP progress during unrelated ingress, with a Tokio heartbeat that must
   progress without any observed scheduling gap reaching 500 ms.
 
-### HTTP/1.1, HTTP/2, axum, and pooling: 9 cases
+### HTTP/1.1, HTTP/2, axum, pooling, and TLS: 14 cases
 
 The public `xdp-net-http` APIs delegate to published `http-local` on the reactor's
 LocalSet. For HTTP/1.1 server tests, the independent
@@ -876,10 +877,17 @@ status, and exact response bodies:
   source port; idle expiry and stream cancellation must not disrupt other streams.
   An early response completes before its gated upload; that upload remains active
   for idle expiry and completes even after clear/drop.
+- Five OpenSSL cases verify HTTPS pooling and HTTP/2 ALPN/multiplexing against
+  Linux peers; untrusted certificates, wrong names, and absent h2 ALPN fail
+  explicitly. Cancelling a stalled handshake reclaims its native socket.
+  The TLS server isolates malformed/stalled peers while serving both HTTP
+  protocols, and HTTP shutdown cancels pending handshakes. An ACK-drop fixture
+  proves public TLS flush waits for ciphertext acknowledgment and TLS write-half
+  close retains readable peer data.
 
-The two original plain HTTP cases retain the async heartbeat. All nine verify zero
+The two original plain HTTP cases retain the async heartbeat. All fourteen verify zero
 remaining sockets and final frame ownership. They do not establish multi-queue
-framework support, TLS, or tonic.
+framework support or tonic.
 
 The [Rust capture helper](crates/xdp-net-test/src/capture.rs) checks
 Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
@@ -950,11 +958,18 @@ semantics.
 
 ### HTTP application APIs
 
-The separate `xdp-net-http` crate provides thin native TCP adapters over published
-`http-local`. It has no bridge, resolver, TLS, redirects, or request retries.
+The separate `xdp-net-http` crate provides HTTP and pooling over caller-supplied
+connected futures-I/O, with native TCP convenience adapters over published
+`http-local`. Like Hyper-util, the HTTP layer does not implement TLS or DNS:
+those belong to the transport connector. There are no redirects or request retries.
 Its default feature is `http1`; `http2` adds prior-knowledge cleartext HTTP/2
 clients and automatic HTTP/1.1/HTTP/2 servers. `axum` adds Router serving and
 includes `http1`, but does not implicitly enable HTTP/2.
+`openssl` exposes standalone verified TLS transports and concurrent server
+handshake helpers using tokio-openssl, explicitly passed by the application.
+It includes HTTP/1.1; select `http2` separately for TLS HTTP/2.
+Default/core builds do not depend on OpenSSL. Networking tests enable TLS and
+require OpenSSL development/runtime libraries.
 
 From this checkout:
 
@@ -966,7 +981,7 @@ axum = { version = "0.8", default-features = false }
 `XdpHttpClient::new(reactor)` defaults to HTTP/1.1 and native `TcpOptions`.
 `with_config` selects TCP options and `HttpVersion`. `connect(SocketAddrV4)`
 returns a persistent `http_local::Connection`; its owned response futures allow
-HTTP/2 multiplexing. `request(Request)` dials an absolute URI with a literal
+HTTP/2 multiplexing. With the default `TcpConnector`, `request(Request)` dials an absolute URI with a literal
 IPv4 host and cleartext `http`, defaulting to port 80. HTTP/1 inserts a missing
 Host and sends path/query. HTTPS, DNS names, IPv6, user information, and zero or
 invalid ports are rejected before native socket allocation. Dialing preserves
@@ -974,14 +989,50 @@ the native ephemeral-port/RSS allocator. TCP timeout settings are native stack
 settings, not an added HTTP handshake/request deadline.
 
 Free functions `http1_connect` and feature-gated `http2_connect` are also
-available. `Connection`, `ResponseFuture`, `HttpVersion`, and server/error types
-are reused rather than duplicating the protocol layer.
+available. `Connection`, `ResponseFuture`, `HttpVersion`, and server types
+are reused rather than duplicating the protocol layer. `Error<E>` preserves the
+custom connector's error and distinguishes transport, HTTP and URI failures.
+
+#### Custom transports
+
+`XdpHttpClient::with_transport(connector, HttpVersion)` and
+`ConnectionPool::with_transport(connector, HttpVersion, PoolConfig)` accept the
+`Transport` trait, or a closure `Fn(Uri, HttpVersion) -> Future<Result<Io, E>>`.
+Connected I/O implements `futures_io::AsyncRead + AsyncWrite + Unpin + 'static`;
+connectors, their futures/I/O and errors need not be `Send`.
+`connect_uri(Uri)` returns a persistent HTTP connection over that transport.
+
+HTTP validates absolute URIs and rejects user information. The connector receives
+the original URI, including scheme/authority/path/query, and the explicitly
+selected HTTP version. It owns address resolution, routing, proxy and TLS policy,
+and must return I/O suitable for that protocol or an error. The HTTP client has
+no TLS fields, provider-specific branches, or implicit TLS setup.
+
+```rust
+let transport = move |uri, version| async move {
+    // Application dialing, then optional TLS and ALPN for `version`.
+    connect_transport(uri, version).await
+};
+let client = xdp_net_http::XdpHttpClient::with_transport(
+    transport, xdp_net_http::HttpVersion::Http1,
+);
+let response = client.request(request).await?;
+```
+
+On servers, `serve_incoming(incoming, service)` and
+`axum::serve_incoming(incoming, router)` accept caller-supplied connection-result
+streams, including TLS-wrapped I/O. The existing native-listener `serve` helpers
+remain conveniences, not a requirement to use native or built-in TLS transports.
 
 #### Connection pooling
 
 `ConnectionPool` is a cloneable worker-local pooled client. Its `request` URI rules
 match `XdpHttpClient`; it returns `Response<PooledBody>`, which preserves Hyper
 frames, trailers, errors, and size hints and works with `BodyExt` consumers.
+Cache keys include scheme and authority, not path/query. HTTP and HTTPS for the
+same host/port cannot share a cached connection. Separate pools do not share
+connections across connector policies; keep a pool's transport policy stable
+while cached entries exist, or clear/create a pool before changing it.
 
 `PoolConfig` follows Hyper-util's idle policy: `idle_timeout = Some(90s)` and
 `max_idle_per_host = usize::MAX` by default. There is no additional global/live
@@ -1018,6 +1069,72 @@ those requests cannot return to the cache. Drop all pool clones (or clear the
 cache), consume/drop response bodies, then await native socket cleanup before
 returning an XdpApp callback. Idle maintenance stops when the last pool clone drops.
 
+#### OpenSSL TLS
+
+TLS runs on the same worker-local runtime and native TCP socket. There are no
+extra threads, reactors, detached handshake tasks, or default handshake timeouts.
+Native TCP timeouts remain independent. Applications can wrap individual
+`TlsConnector::connect`/`TlsAcceptor::accept` operations in their own timeout.
+
+Supply application-configured `openssl::ssl::SslConnector` and `SslAcceptor`
+contexts for trust roots, certificate chains, private keys, TLS versions, and
+optional client-certificate policy. No keys/certificates are embedded by the
+library. `TlsConnector::new(context, server_name)` binds a fixed verification
+name/SNI; dialing still uses a literal IPv4 address, without DNS resolution.
+The adapter enables peer and name verification even if the connector context
+disabled peer verification. Application-supplied verification callbacks remain
+the application's responsibility.
+
+```rust
+let connector = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())?;
+let tls = xdp_net_http::tls::TlsConnector::new(connector.build(), "service.example")?;
+let transport = xdp_net_http::tls::TlsTransport::new(
+    worker.reactor.clone(), xdp_net::tcp::TcpOptions::default(), tls,
+);
+let client = xdp_net_http::XdpHttpClient::with_transport(
+    transport, xdp_net_http::HttpVersion::Http1,
+);
+```
+
+This explicitly supplied `TlsTransport` requires `https` URIs, defaulting to port
+443; `TcpConnector` remains `http`-only. There is no downgrade fallback.
+Applications can instead supply their own TLS connector. HTTP/1 offers `http/1.1` ALPN
+(absent ALPN is allowed); HTTP/2 offers only `h2` and requires that negotiation.
+TLS/OpenSSL errors retain their causes through the client's `Connect` error.
+
+Pass `TlsTransport` to `ConnectionPool::with_transport` for a pool with that
+HTTPS-only connector. Its private TLS policy is fixed and shared only with the
+pool's clones. The existing request/upload/body ownership and clear/drop rules apply.
+
+For a TLS server, set certificate/key and call `tls::configure_alpn(&mut builder)`
+before building the acceptor. This selects supported HTTP protocols, preferring
+HTTP/2 when enabled. Supply the resulting `tls::incoming` stream to the ordinary
+HTTP/axum incoming API:
+
+```rust
+let incoming = xdp_net_http::tls::incoming(
+    listener, acceptor, std::num::NonZeroUsize::new(16).unwrap(),
+);
+xdp_net_http::axum::serve_incoming(incoming, router)
+.with_graceful_shutdown(http_shutdown)
+.await?;
+```
+
+The nonzero limit bounds simultaneous peer handshakes, not live HTTP connections.
+Failed handshakes are logged and isolated; native accept errors remain terminal.
+A stalled peer occupies one slot until cancellation; other peers progress while
+slots remain. No timeout means all slots can be occupied indefinitely, so
+applications needing a deadline should use their own incoming/handshake policy.
+HTTP graceful shutdown drops incoming and cancels pending handshakes before
+draining accepted HTTP connections. Configure a tracing subscriber for failures.
+
+`TlsStream` implements futures-I/O. OpenSSL's internal BIO flush is submission-only
+because its flush callback does not mark WouldBlock as retryable; public TLS
+flush still waits for native TCP acknowledgment. Close sends `close_notify` once,
+then flushes ciphertext and closes TCP's write half, preserving reads until peer
+TLS EOF. Dropping a stream alone does not promise `close_notify`. Bare transport
+EOF is not automatically accepted as clean TLS EOF.
+
 Native streams need no bridge or explicit compatibility wrapper. Serve inside
 the worker's existing LocalSet:
 
@@ -1047,18 +1164,20 @@ Runnable examples (build as the normal user; run the resulting executable with
 privileges only on a dedicated test interface):
 
 ```bash
-cargo build -p xdp-net-http --examples --features http2,axum --locked --jobs 1
+cargo build -p xdp-net-http --examples --features http2,axum,openssl --locked --jobs 1
 sudo -A target/debug/examples/http_client server0 http://192.0.2.1:8001/
 sudo -A target/debug/examples/http_client server0 http://192.0.2.1:8001/ --protocol http2
 sudo -A target/debug/examples/http_client server0 http://192.0.2.1:8001/ --pool --requests 5
 sudo -A target/debug/examples/axum_server server0 --port 8000
+sudo -A target/debug/examples/http_client server0 https://192.0.2.1:8443/ --ca ca.pem --tls-server-name service.example --pool
+sudo -A target/debug/examples/axum_server server0 --port 8443 --cert server-chain.pem --key server-key.pem
 ```
 
 The [client](crates/xdp-net-http/examples/http_client.rs) caps response collection
 at 1 MiB. The [axum server](crates/xdp-net-http/examples/axum_server.rs) caps request
 bodies at 1 MiB; Ctrl+C signals HTTP drain rather than cancelling XdpApp.
 Both wait for native socket cleanup before callback completion. HTTP/2 is
-cleartext only; TLS and tonic are separate follow-up work.
+cleartext or optional OpenSSL TLS; tonic remains separate follow-up work.
 
 Writes preserve partial-I/O semantics. `flush()` waits for acknowledgment;
 `close()` flushes then issues write-half FIN while retaining the readable

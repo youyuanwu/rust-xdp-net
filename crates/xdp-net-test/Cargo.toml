@@ -23,12 +23,14 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util.workspace = true
 tower.workspace = true
 xdp-net = { workspace = true, features = ["tokio"] }
-xdp-net-http = { workspace = true, features = ["http2", "axum"] }
+xdp-net-http = { workspace = true, features = ["http2", "axum", "openssl"] }
 
 [dev-dependencies]
 axum.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
+openssl.workspace = true
+tokio-openssl.workspace = true
 tokio = { workspace = true, features = ["net"] }
 
 [[test]]
