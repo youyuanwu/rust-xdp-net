@@ -14,15 +14,19 @@ anyhow.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
+http-local = { workspace = true, features = ["axum"] }
 hyper.workspace = true
-hyper-util.workspace = true
 libc.workspace = true
 nix.workspace = true
 serde_json.workspace = true
 smoltcp.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util.workspace = true
+tower.workspace = true
 xdp-net = { workspace = true, features = ["tokio"] }
+
+[dev-dependencies]
+axum.workspace = true
 
 [[test]]
 name = "networking"

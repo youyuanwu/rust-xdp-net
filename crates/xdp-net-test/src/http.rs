@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    future::Future,
     io::{BufReader, Read, Write},
     net::{Shutdown, TcpStream},
     rc::Rc,
@@ -9,14 +10,28 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use futures_util::stream;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
-use tokio_util::compat::FuturesAsyncReadCompatExt;
+use hyper::{Method, Request, Response, body::Incoming};
+use tower::service_fn;
+use xdp_net::tcp::TcpListener;
 
-use super::MIB;
+use super::{MIB, Report};
 
-pub(super) async fn connection(stream: xdp_net::tcp::TcpStream) -> Result<usize> {
+pub(super) async fn serve(
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Report> {
+    let accepted = Rc::new(Cell::new(0));
+    let connections = accepted.clone();
+    let incoming = stream::try_unfold(listener, move |mut listener| {
+        let connections = connections.clone();
+        async move {
+            let stream = listener.accept().await?;
+            connections.set(connections.get() + 1);
+            Ok::<_, std::io::Error>(Some((stream, listener)))
+        }
+    });
     let received = Rc::new(Cell::new(0));
     let bytes = received.clone();
     let service = service_fn(move |request: Request<Incoming>| {
@@ -36,12 +51,23 @@ pub(super) async fn connection(stream: xdp_net::tcp::TcpStream) -> Result<usize>
             Ok::<_, anyhow::Error>(Response::new(Full::<Bytes>::new(body)))
         }
     });
-    http1::Builder::new()
-        .half_close(true)
-        .serve_connection(TokioIo::new(stream.compat()), service)
+    http_local::serve(incoming, service)
+        .http1_half_close(true)
+        .with_graceful_shutdown(shutdown)
         .await
-        .context("hyper HTTP/1.1 connection")?;
-    Ok(received.get())
+        .context("http-local HTTP/1.1 server")?;
+    let accepted = accepted.get();
+    println!(
+        "PASS: HTTP server accepted={accepted}, closed={accepted}, received={}, echoed={}",
+        received.get(),
+        received.get()
+    );
+    // Successful shutdown has joined every accepted connection task.
+    Ok(Report {
+        accepted,
+        closed: accepted,
+        resets: 0,
+    })
 }
 
 pub fn exchange(

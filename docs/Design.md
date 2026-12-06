@@ -2,7 +2,8 @@
 
 Status: owned packet queues, sustained raw-I/O verification, smoltcp TCP/IP,
 a cooperative reactor with thread-local futures-io TCP and async IPv4 UDP, and
-hyper HTTP/1.1 interoperability through tokio-util compatibility are implemented.
+HTTP/1.1 and single-queue axum interoperability through published `http-local`
+are implemented.
 Explicit queue selection, native-veth/copy-mode two-queue raw delivery, and
 queue-owning workers are also implemented. Two-queue passive TCP now verifies a
 shared address/port, stable flow ownership, and bounded ARP-reply sharing.
@@ -11,8 +12,9 @@ reuse, and receive-pressure isolation with deterministic UDP steering.
 Fixed-peer UDP clients now reuse typed RSS/port allocation with UDP-specific
 querying, peer-filtered receive, and two-worker routed/on-link acceptance.
 RSS-aware multi-queue active opens are implemented and verified with explicit
-veth reply steering, not physical RSS. The remaining control/failure gates come before
-axum, HTTP/2, and tonic; those features are not implemented yet.
+veth reply steering, not physical RSS. Remaining control/failure gates and
+multi-queue framework acceptance are separate from the single-queue axum proof.
+HTTP/2 and tonic networking acceptance are not implemented yet.
 The dedicated [multi-queue design](MultiQueue.md) defines the proposed
 ownership, steering, control-plane, lifecycle, and acceptance gates.
 
@@ -34,12 +36,12 @@ copy mode also copies packet data between kernel buffers and UMEM. Neither
 native XDP nor AF_XDP zero-copy implies application-level zero-copy.
 
 Async userspace TCP now communicates with an ordinary
-Linux peer over isolated veths. Hyper HTTP/1.1 now works on Tokio LocalSet;
+Linux peer over isolated veths. HTTP/1.1 and axum now work on Tokio LocalSet;
 multi-queue passive TCP and opt-in RSS-aware clients now work too, with
 deterministic virtual steering. The next steps are the remaining control/failure
 gates and physical-NIC reply-placement validation.
-Defer axum routing until those gates pass, keeping the existing single-queue
-and HTTP tests as regression gates.
+Keep the single-queue HTTP/axum tests as regression gates while completing
+those multi-queue gates.
 
 ## Current evidence
 
@@ -109,9 +111,8 @@ to Tokio read/write traits, preserving partial I/O, acknowledgment flushes,
 and write-half shutdown. The core library has no mandatory Tokio dependency or
 custom Tokio I/O implementation. The optional `tokio` feature provides a general
 [`XdpApp` runner](../crates/xdp-net/src/app.rs), not a different socket API. The
-[HTTP helpers](../crates/xdp-net-test/src/http.rs) verify hyper HTTP/1.1 over
-`hyper_util::rt::TokioIo::new(stream.compat())`, with the reactor and
-connection tasks on one LocalSet:
+[HTTP helpers](../crates/xdp-net-test/src/http.rs) use published `http-local`
+with native futures-I/O streams, the reactor, and connection tasks on one LocalSet:
 
 - Multiple requests on one persistent connection, including empty and exact
   1 MiB request/response bodies with 4 KiB TCP buffers.
@@ -119,14 +120,20 @@ connection tasks on one LocalSet:
 - A client write-half FIN before reading the final response, followed by
   server EOF and complete socket/frame reclamation.
 - Eight concurrent Linux clients with exact 64 KiB responses.
+- A single-queue axum POST route with persistent requests, empty and 1 MiB
+  bodies, captured backpressure, and client write-half FIN. An independent HTTP
+  shutdown signal starts draining while a handler is blocked; the exact response
+  completes and native sockets are reclaimed before the XdpApp callback returns.
 
 The client uses ordinary Linux TCP sockets and validates HTTP status, framing,
 and response bytes independently of hyper. The existing timer-fairness and
-ownership gates also cover these HTTP scenarios. HTTP/1.1 uses `spawn_local`
-and needs no separate hyper executor implementation.
+ownership gates cover the two plain HTTP scenarios. The axum case retains the
+socket/frame ownership gates through XdpApp. `http-local` owns local connection
+tasks and joins them on graceful shutdown; connection errors are logged and
+isolated, while accept errors and task panics stop the server.
 
 These are functional tests, not evidence of physical-NIC native-XDP operation,
-zero-copy, low idle CPU consumption, HTTP/2/framework compatibility, or
+zero-copy, low idle CPU consumption, HTTP/2, multi-queue framework compatibility, or
 performance parity.
 
 The [multi-queue raw cases](../crates/xdp-net-test/tests/networking/multi_queue.rs)
@@ -415,8 +422,8 @@ Cancelled accept/read/write operations do not transfer additional data or
 connections. Cancelled connects become aborted, reactor-owned closing sockets.
 Applications adapt these streams with `tokio_util::compat::FuturesAsyncReadCompatExt`;
 the wrapper's `poll_shutdown` delegates to the same write-half-close operation.
-Hyper HTTP/1.1 wraps `stream.compat()` in `TokioIo` on a LocalSet.
-Other framework integrations remain future work.
+Published `http-local` adapts native streams internally for HTTP/1.1 and axum on
+a LocalSet. HTTP/2 and tonic networking acceptance remain future work.
 
 The reactor caps the socket set at 128 entries, including listener backlog,
 active streams, and closing sockets. An accept reserves its replacement
@@ -553,8 +560,9 @@ not accumulate sockets or frames.
 
 ### 5. Multi-queue TCP (in progress)
 
-Complete this milestone before adding axum, HTTP/2, or tonic. Merely making
-the queue ID configurable or binding two sockets is not sufficient.
+Complete this milestone before claiming multi-queue framework acceptance.
+The single-queue axum proof does not satisfy those gates. Merely making the
+queue ID configurable or binding two sockets is not sufficient.
 
 The detailed proposal is in [MultiQueue.md](MultiQueue.md). Its sequence is:
 
@@ -581,8 +589,10 @@ RSS behavior or performance gains.
 
 Add gates in increasing dependency order:
 
-1. Completed: hyper HTTP/1.1 request/response on Tokio LocalSet.
-2. After milestone 5: axum routing and concurrent requests.
+1. Completed: HTTP/1.1 request/response on Tokio LocalSet through `http-local`.
+2. Completed for one queue: axum routing, persistent requests, backpressure,
+   half-close, and graceful HTTP drain before XdpApp completion. Multi-queue
+   axum and concurrent axum requests remain follow-up acceptance.
 3. HTTP/2 persistent and multiplexed requests.
 4. tonic unary and streaming gRPC.
 
@@ -667,7 +677,7 @@ DPDK-equivalent performance from functional parity.
    removed once its cases were covered by async tests.
 4. Completed: the cooperative reactor and async socket layer, verified on Tokio
    LocalSet with the existing interoperability and packet ownership gates.
-5. Completed: tokio-util compatibility and hyper HTTP/1.1 on LocalSet,
+5. Completed: tokio-util compatibility and HTTP/1.1 through `http-local` on LocalSet,
    including keep-alive, large bodies, backpressure, half-close, and concurrency.
 6. Completed for raw packets: explicit queue/mode selection, two native-veth RX
    queues with private UMEMs, verified steering swaps, and libxdp attachment
@@ -678,8 +688,9 @@ DPDK-equivalent performance from functional parity.
    RSS querying. Active opens pass deterministic two-worker reply steering.
    Next: the remaining control/failure gates and hardware RSS validation in
    [MultiQueue.md](MultiQueue.md).
-7. After multi-queue acceptance passes: axum routing, followed by HTTP/2 and
-   tonic integrations with explicit local-executor compatibility checks.
+7. Completed for one queue: axum routing and graceful drain via `http-local`.
+   After multi-queue acceptance passes: multi-queue axum, followed by HTTP/2 and
+   tonic networking tests with explicit local-executor compatibility checks.
 8. Dedicated-NIC operation, hardware RSS validation, and measured performance
    scaling; an approved device may be needed earlier if virtual devices cannot
    exercise the multi-queue acceptance tests.
