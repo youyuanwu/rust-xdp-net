@@ -20,6 +20,9 @@ including HTTPS pooling, HTTP/2 ALPN and cancellation. Tonic and multi-queue
 framework acceptance remain follow-up work.
 The dedicated [multi-queue design](MultiQueue.md) defines the proposed
 ownership, steering, control-plane, lifecycle, and acceptance gates.
+The proposed [same-NIC design](SameNic.md) adds a separate userspace IP,
+selective redirection, and explicit attachment/publication ownership so Linux
+can retain unrelated traffic. Shared-uplink operation is not implemented.
 
 ## Objective
 
