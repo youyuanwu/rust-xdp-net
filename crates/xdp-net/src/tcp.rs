@@ -259,6 +259,23 @@ impl TcpStream {
         Ok(stream)
     }
 
+    pub fn local_addr(&self) -> io::Result<SocketAddrV4> {
+        let shared = self.reactor.shared.borrow();
+        shared.check()?;
+        let endpoint = shared
+            .sockets
+            .get::<tcp::Socket>(self.handle)
+            .local_endpoint()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "TCP local address is unavailable",
+                )
+            })?;
+        let IpAddress::Ipv4(address) = endpoint.addr;
+        Ok(SocketAddrV4::new(address, endpoint.port))
+    }
+
     pub fn peer_addr(&self) -> io::Result<SocketAddrV4> {
         let shared = self.reactor.shared.borrow();
         shared.check()?;

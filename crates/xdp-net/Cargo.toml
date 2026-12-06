@@ -7,12 +7,13 @@ description = "Bounded, owned packet I/O over AF_XDP"
 publish = false
 
 [features]
-tokio = ["dep:tokio"]
+tokio = ["dep:tokio", "tokio/io-util", "dep:futures-util"]
 test-util = []
 
 [dependencies]
 anyhow.workspace = true
 futures-io.workspace = true
+futures-util = { workspace = true, optional = true }
 libc.workspace = true
 libxdp-sys.workspace = true
 rtrb.workspace = true
@@ -24,8 +25,13 @@ xsk-rs.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 signal-hook.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util.workspace = true
 
 [[example]]
 name = "tcp_echo_server"
+required-features = ["tokio"]
+
+[[example]]
+name = "tcp_bridge_echo"
 required-features = ["tokio"]

@@ -102,10 +102,16 @@ and listening port. Keep the address out of the Linux kernel configuration.
 Support both passive accepts and active connects. Preserve the existing
 single-queue API, generic-XDP/copy-mode tests, and hyper HTTP/1.1 behavior.
 
-Not included: shared UMEM, application-level cross-thread stream handles,
-connection migration, dynamic worker resizing, CPU affinity, jumbo frames,
+Not included: shared UMEM, connection migration, dynamic worker resizing, CPU affinity, jumbo frames,
 hardware offloads, arbitrary-peer UDP clients, or zero-copy. Multi-queue correctness is not a
 performance claim.
+
+An optional [Tokio TCP bridge](../crates/xdp-net/src/bridge.rs) exposes channel/
+byte-buffer-backed `Send` stream handles to external runtimes. Real sockets and
+UMEM remain queue-local. Services bind on every selected worker; clients still
+use native RSS-aware source ports. This is a copying compatibility path, not
+connection migration or cross-queue packet forwarding. See the
+[bridge usage and bounds](../README.md#tcp-bridge-for-external-runtimes).
 
 ### Opt-in UDP service contract
 

@@ -123,6 +123,87 @@ TCP active connects require an opt-in RSS placement policy and otherwise return
 clients require their own UDP RSS policy.
 The core device/reactor/TCP/UDP APIs remain usable without Tokio.
 
+### TCP bridge for external runtimes
+
+The optional `tokio` feature also exposes
+[`TcpBridge`](crates/xdp-net/src/bridge.rs). Native sockets stay worker-local,
+while `BridgeTcpStream` and `BridgeTcpListener` can move to ordinary Tokio tasks
+or other OS threads. The bridge handle is cloneable and `Send + Sync`.
+It is a copying compatibility layer, not socket/connection migration.
+
+```rust,no_run
+use xdp_net::{XdpApp, bridge::TcpBridge, tcp::TcpOptions};
+
+let bridge = TcpBridge::new([0])?;
+let external = bridge.clone();
+let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse().expect("valid service CIDR"));
+let shutdown = app.shutdown_handle();
+std::thread::scope(|scope| {
+    let stop = shutdown.clone();
+    let backend = scope.spawn(move || {
+        let result = app.run(move |worker| {
+            let bridge = bridge.clone();
+            async move { bridge.run(worker).await }
+        });
+        if result.is_err() { stop.request(); }
+        result
+    });
+    // Create/run/drop the user's multithreaded Tokio runtime here.
+    // Await external.wait_ready(), then use external.listen/connect.
+    // Use futures_io traits, or stream.compat() for Tokio traits.
+    drop(external);
+    shutdown.request();
+    backend.join().map_err(|_| anyhow::anyhow!("XdpApp thread panicked"))?
+})?;
+# Ok::<(), anyhow::Error>(())
+```
+
+The runnable [tcp_bridge_echo example](crates/xdp-net/examples/tcp_bridge_echo.rs)
+uses this order: start XdpApp in the background, run a two-thread Tokio
+application with `tokio::spawn`, drop the user runtime, then request shutdown and
+join XdpApp. It echoes one connection on queue zero in generic/copy mode:
+
+```sh
+cargo build -p xdp-net --example tcp_bridge_echo --features tokio --locked --jobs 1
+sudo -A target/debug/examples/tcp_bridge_echo server0
+```
+
+Use the same queue set in both configurations and the appropriate XDP mode for
+the interface (the verified two-queue veth setup requires native mode). `run`
+must remain awaited as the worker callback; returning it cancels local relays.
+Commands wait for every configured worker to register. Worker exit closes the
+bridge permanently and wakes pending operations with explicit errors.
+Caller timeouts/cancellation are appropriate while waiting for startup.
+The bridge creates no threads, runtimes, NIC settings, or steering rules.
+
+`listen` binds on every configured worker and combines their accepts; stable
+service steering and queue-zero ARP remain required. Dropping a listener stops
+acceptance without closing already accepted streams. `connect` chooses a worker
+and invokes native source-port/RSS selection. Multi-queue clients still require
+`XdpApp::rss`; a bridge cannot bypass native placement guards.
+Native accept errors, including socket-capacity `OutOfMemory`, terminate that
+listener on every worker and are returned on subsequent accepts. There is no
+automatic retry; callers can drop/recreate the listener after native cleanup.
+Already delivered streams remain independent. A connection reset during handoff
+is returned as a connection-specific accept error without stopping the listener
+or worker.
+
+Each stream has two bounded 16 KiB byte buffers and 4 KiB relay chunks. Writes
+accept at most 4 KiB per call, then apply backpressure. Command and accept queues
+have 16 entries; one flush/close control is outstanding per stream. Native
+socket/backlog limits still apply. A cancelled pending flush retains its receipt
+and is completed before subsequent writes; a requested close cannot be undone
+by cancelling its future.
+Flush waits for native TCP acknowledgment of all preceding bytes. Close flushes
+and sends write-half FIN, preserving incoming responses. Drop cancels the relay;
+normal peer EOF is distinct from worker failure, including with a full RX buffer.
+Setup cancellation rolls back sockets/listeners through normal native cleanup.
+
+This adds buffer copies, local relay tasks, and cross-thread synchronization.
+Prefer native sockets with `http-local` when applications can stay on workers.
+UDP bridging, Quinn adapters, native tonic transport wrappers, TLS and connection
+pooling are not included.
+
 ### Single-queue UDP
 
 [UdpSocket](crates/xdp-net/src/udp.rs) wraps a worker-local smoltcp socket,
@@ -467,7 +548,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 55 cases are defined in
+All 58 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -521,6 +602,32 @@ allocation rollback, socket limits, port release, and failure/shutdown wakeups.
 Connected tests also cover exact peer IP/port filtering before truncation,
 bounded-filter continuation, peer-restricted sends, destination-aware source
 selection, cross-worker exclusive UDP reservations, and TCP/UDP policy isolation.
+
+### TCP bridge: 3 cases
+
+- A listener on both queues serves two simultaneous exact 1 MiB Linux flows
+  through `Send` handles on an external two-thread Tokio runtime. Accepted
+  streams survive listener drop and retain source/worker ownership.
+- Four RSS-aware outbound clients, two per worker, exchange 1 MiB each with
+  Linux. Independent reverse-tuple rules and counters verify source-port/queue
+  placement; response reads continue after local write-half close.
+- Live traffic precedes shutdown with pending stream reads and listener accepts.
+  Both report worker loss, not EOF, and the runner verifies full cleanup and no
+  remaining XDP attachment.
+
+`with_app` first launches XdpApp on a background thread. Its controller then runs
+the user's multithreaded Tokio runtime while Linux peers run on separate threads.
+Successful server/client cases drop that runtime before requesting XdpApp shutdown.
+Unexpected backend shutdown cancels external work so test failure cannot leave
+its startup wait hanging. The worker-shutdown case intentionally retains
+external futures across backend shutdown to verify their failure wakeups.
+
+Unprivileged bridge tests verify bounded partial writes/backpressure, cancelled
+flush receipts, native-ack flush/half-close, cancellation errors versus EOF,
+reactor failure with a full receive buffer, and cancelled-setup socket cleanup.
+Real native TCP reset-before-handoff tests require the same worker/listener to
+serve another connection. Socket exhaustion tests require terminal OOM on all
+listener workers after capacity is freed, while delivered streams still carry data.
 
 ### General application runner: 14 cases
 

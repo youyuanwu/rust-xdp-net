@@ -1,6 +1,7 @@
 mod app;
 mod arp;
 mod async_tcp;
+mod bridge;
 mod harness;
 mod http;
 mod multi_queue;
