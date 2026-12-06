@@ -2,13 +2,13 @@
 
 Linux AF_XDP packet I/O and thread-local async TCP/UDP using
 [xsk-rs](https://github.com/DouglasGray/xsk-rs), libxdp, and smoltcp.
-Tokio LocalSet and hyper HTTP/1.1 interoperability are verified.
+Tokio LocalSet, HTTP/1.1, and single-queue axum interoperability through
+[http-local](https://crates.io/crates/http-local) are verified.
 Two-queue raw delivery and worker-local passive TCP are verified, including
 shared-IP/port flow ownership and bounded ARP-reply sharing.
 Opt-in two-queue UDP servers verify the same worker/ARP infrastructure with
 fixed service ports and explicit flow steering.
-Axum, HTTP/2, and tonic follow only after per-queue
-ownership, flow steering, and ARP/neighbor handling are verified.
+Multi-queue framework acceptance, HTTP/2, and tonic remain follow-up work.
 See the [design](docs/Design.md) for the architecture and the dedicated
 [multi-queue design](docs/MultiQueue.md) for the next milestone.
 The [ARP design](docs/ARP.md) describes bounded reply sharing and neighbor-cache
@@ -19,7 +19,7 @@ ownership.
 | Crate | Purpose |
 | --- | --- |
 | `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP/UDP, optional Tokio application runner |
-| `xdp-net-test` | Test-support library plus raw, TCP, UDP, and HTTP/1.1 integration tests |
+| `xdp-net-test` | Test-support library plus raw, TCP, UDP, HTTP/1.1, and axum integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
 Integration tests run Rust code in-process with typed readiness/shutdown
@@ -594,7 +594,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 62 cases are defined in
+All 63 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -839,9 +839,9 @@ The futures-io TCP sockets run alongside their reactor on Tokio LocalSet:
 - TCP progress during unrelated ingress, with a Tokio heartbeat that must
   progress without any observed scheduling gap reaching 500 ms.
 
-### HTTP/1.1: 2 cases
+### HTTP/1.1 and axum: 3 cases
 
-A hyper server runs on the same LocalSet as the reactor. The independent
+A published `http-local` server runs on the same LocalSet as the reactor. The independent
 Linux client uses standard-library TCP sockets and checks HTTP framing,
 status, and exact response bodies:
 
@@ -851,9 +851,14 @@ status, and exact response bodies:
   recovery. The final request half-closes the client's write side before
   reading the response and verifies the server's closing EOF.
 - Eight concurrent clients, each receiving its exact 64 KiB response.
+- An axum POST route with keep-alive, empty and 1 MiB bodies, half-close, and
+  captured backpressure. A separate HTTP shutdown signal arrives while its
+  handler is waiting; the server must drain the exact response and reclaim its
+  native sockets before the XdpApp callback returns.
 
-These cases retain the async heartbeat, zero remaining sockets, and final
-frame-ownership checks. They do not establish HTTP/2, axum, or tonic support.
+The two plain HTTP cases retain the async heartbeat. All three verify zero
+remaining sockets and final frame ownership. They do not establish HTTP/2,
+multi-queue axum, or tonic support.
 
 The [Rust capture helper](crates/xdp-net-test/src/capture.rs) checks
 Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
@@ -922,21 +927,36 @@ Tokio read/write traits without changing thread-local ownership.
 Tokio `shutdown()` delegates to futures-io `close()`, preserving write-half-close
 semantics.
 
-For hyper HTTP/1.1, wrap the adapted stream in `hyper_util::rt::TokioIo`:
+For HTTP/1.1 and axum, the application can depend on published `http-local`:
 
-```rust
-use tokio_util::compat::FuturesAsyncReadCompatExt;
-
-let io = hyper_util::rt::TokioIo::new(stream.compat());
+```toml
+http-local = { version = "0.2.0", features = ["axum"] }
+axum = { version = "0.8", default-features = false }
 ```
 
-Pass it to `hyper::server::conn::http1::Builder::serve_connection`. Drive the
-connection with `spawn_local` while the reactor runs on the same LocalSet;
-HTTP/1.1 does not require a separate hyper executor adapter. If clients
-may send FIN before reading their response, enable the builder's
-`half_close(true)`. Hyper dependencies belong to the application, not
-`xdp-net`, as does `tokio-util`. Axum, HTTP/2, and tonic integrations remain
-future work.
+Pass native streams directly; no bridge or explicit compatibility wrapper is
+needed. Turn a native listener into a stream of connection results and serve
+inside the worker's existing LocalSet:
+
+```rust
+let incoming = futures_util::stream::try_unfold(listener, |mut listener| async move {
+    let stream = listener.accept().await?;
+    Ok::<_, std::io::Error>(Some((stream, listener)))
+});
+http_local::axum::serve(incoming, router)
+    .http1_half_close(true)
+    .with_graceful_shutdown(http_shutdown)
+    .await?;
+```
+
+`http1_half_close(true)` preserves responses after a client's write-half FIN.
+`http-local` owns and joins connection tasks; accept errors and task panics are
+terminal, while individual HTTP connection errors are logged and isolated.
+There is no default HTTP drain timeout. For graceful XdpApp completion, use a
+separate HTTP shutdown signal, await HTTP drain and native socket cleanup, then
+return the worker callback. Requesting XdpApp shutdown instead cancels callbacks.
+HTTP dependencies remain in the application/test layer, not the core `xdp-net`
+dependency graph. HTTP/2 and tonic networking acceptance remain future work.
 
 Writes preserve partial-I/O semantics. `flush()` waits for acknowledgment;
 `close()` flushes then issues write-half FIN while retaining the readable
