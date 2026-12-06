@@ -9,7 +9,7 @@ Two-queue raw delivery and worker-local passive TCP are verified, including
 shared-IP/port flow ownership and bounded ARP-reply sharing.
 Opt-in two-queue UDP servers verify the same worker/ARP infrastructure with
 fixed service ports and explicit flow steering.
-Multi-queue framework acceptance, pooling, and tonic remain follow-up work.
+Multi-queue framework acceptance, TLS, and tonic remain follow-up work.
 See the [design](docs/Design.md) for the architecture and the dedicated
 [multi-queue design](docs/MultiQueue.md) for the next milestone.
 The [ARP design](docs/ARP.md) describes bounded reply sharing and neighbor-cache
@@ -20,7 +20,7 @@ ownership.
 | Crate | Purpose |
 | --- | --- |
 | `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP/UDP, optional Tokio application runner |
-| `xdp-net-http` | Worker-local HTTP/1.1 and HTTP/2 clients/servers, optional axum adapters |
+| `xdp-net-http` | Worker-local HTTP/1.1 and HTTP/2 clients/servers, connection pooling, optional axum adapters |
 | `xdp-net-test` | Test-support library plus raw, TCP, UDP, HTTP/1.1, HTTP/2, and axum integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
@@ -204,8 +204,8 @@ Setup cancellation rolls back sockets/listeners through normal native cleanup.
 
 This adds buffer copies, local relay tasks, and cross-thread synchronization.
 Prefer native sockets with `http-local` when applications can stay on workers.
-Quinn adapters, native tonic transport wrappers, TLS and connection pooling are
-not included.
+Quinn adapters, native tonic transport wrappers, and TLS are not included.
+Worker-local HTTP pooling is available separately through `xdp-net-http`.
 
 ### UDP bridge for external runtimes
 
@@ -596,7 +596,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 66 cases are defined in
+All 69 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -841,7 +841,7 @@ The futures-io TCP sockets run alongside their reactor on Tokio LocalSet:
 - TCP progress during unrelated ingress, with a Tokio heartbeat that must
   progress without any observed scheduling gap reaching 500 ms.
 
-### HTTP/1.1, HTTP/2, and axum: 6 cases
+### HTTP/1.1, HTTP/2, axum, and pooling: 9 cases
 
 The public `xdp-net-http` APIs delegate to published `http-local` on the reactor's
 LocalSet. For HTTP/1.1 server tests, the independent
@@ -868,10 +868,18 @@ status, and exact response bodies:
   in-flight stream is observed by the Linux server without stopping other streams.
 - An axum HTTP/2 server streams two exact responses to an independent Linux
   Hyper client over one connection, then drains and reclaims native sockets.
+- Three pool cases verify HTTP/1 reuse, unread-body exclusivity, per-origin idle
+  limits, disabled caching, no cross-origin eviction, closed-connection removal,
+  immediate native socket-cap errors, no replay after a server-observed failure,
+  and actual idle expiry. Clear/drop preserve
+  active bodies. Concurrent first HTTP/2 requests must share one Linux-observed
+  source port; idle expiry and stream cancellation must not disrupt other streams.
+  An early response completes before its gated upload; that upload remains active
+  for idle expiry and completes even after clear/drop.
 
-The two original plain HTTP cases retain the async heartbeat. All six verify zero
+The two original plain HTTP cases retain the async heartbeat. All nine verify zero
 remaining sockets and final frame ownership. They do not establish multi-queue
-framework support, TLS, pooling, or tonic.
+framework support, TLS, or tonic.
 
 The [Rust capture helper](crates/xdp-net-test/src/capture.rs) checks
 Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
@@ -943,7 +951,7 @@ semantics.
 ### HTTP application APIs
 
 The separate `xdp-net-http` crate provides thin native TCP adapters over published
-`http-local`. It has no bridge, resolver, TLS, pooling, redirects, or retries.
+`http-local`. It has no bridge, resolver, TLS, redirects, or request retries.
 Its default feature is `http1`; `http2` adds prior-knowledge cleartext HTTP/2
 clients and automatic HTTP/1.1/HTTP/2 servers. `axum` adds Router serving and
 includes `http1`, but does not implicitly enable HTTP/2.
@@ -968,6 +976,47 @@ settings, not an added HTTP handshake/request deadline.
 Free functions `http1_connect` and feature-gated `http2_connect` are also
 available. `Connection`, `ResponseFuture`, `HttpVersion`, and server/error types
 are reused rather than duplicating the protocol layer.
+
+#### Connection pooling
+
+`ConnectionPool` is a cloneable worker-local pooled client. Its `request` URI rules
+match `XdpHttpClient`; it returns `Response<PooledBody>`, which preserves Hyper
+frames, trailers, errors, and size hints and works with `BodyExt` consumers.
+
+`PoolConfig` follows Hyper-util's idle policy: `idle_timeout = Some(90s)` and
+`max_idle_per_host = usize::MAX` by default. There is no additional global/live
+connection cap or cross-origin LRU eviction. The native reactor's 128-socket cap
+(including backlog and closing sockets) remains authoritative; exhaustion
+returns the native error, without waiting or evicting other origins.
+`max_idle_per_host = 0` disables caching and HTTP/2 sharing. `idle_timeout = None`
+disables idle expiry; a zero timeout discards connections once idle.
+
+HTTP/1 connections remain exclusive until the complete response body is consumed;
+dropping an incomplete body retires that connection. HTTP/2 readiness is not
+idleness: shared connections stay protected while requests/bodies are active.
+Outgoing uploads remain active independently of received response bodies, so an
+early completed response cannot cause an unfinished upload to expire.
+Concurrent first HTTP/2 requests share a dial, and cancelling one stream leaves
+other streams intact. Closed cached connections may be replaced before dispatch,
+but failed dispatched requests are never retried.
+
+Positive idle timeouts require a timer-enabled Tokio runtime, already provided
+by XdpApp. Expired entries are removed on checkout and periodic collection.
+Pool expiry never cancels active requests; native TCP timeouts remain independent
+and can close sockets earlier than the pool timeout.
+
+```rust
+let pool = xdp_net_http::ConnectionPool::new(worker.reactor.clone());
+let response = pool.request(request).await?;
+let bytes = response.into_body().collect().await?.to_bytes();
+pool.clear();
+```
+
+`with_config(reactor, ClientConfig, PoolConfig)` selects protocol/TCP and cache
+settings. Clear affects all clones, without cancelling in-flight requests/bodies;
+those requests cannot return to the cache. Drop all pool clones (or clear the
+cache), consume/drop response bodies, then await native socket cleanup before
+returning an XdpApp callback. Idle maintenance stops when the last pool clone drops.
 
 Native streams need no bridge or explicit compatibility wrapper. Serve inside
 the worker's existing LocalSet:
@@ -1001,6 +1050,7 @@ privileges only on a dedicated test interface):
 cargo build -p xdp-net-http --examples --features http2,axum --locked --jobs 1
 sudo -A target/debug/examples/http_client server0 http://192.0.2.1:8001/
 sudo -A target/debug/examples/http_client server0 http://192.0.2.1:8001/ --protocol http2
+sudo -A target/debug/examples/http_client server0 http://192.0.2.1:8001/ --pool --requests 5
 sudo -A target/debug/examples/axum_server server0 --port 8000
 ```
 
@@ -1008,7 +1058,7 @@ The [client](crates/xdp-net-http/examples/http_client.rs) caps response collecti
 at 1 MiB. The [axum server](crates/xdp-net-http/examples/axum_server.rs) caps request
 bodies at 1 MiB; Ctrl+C signals HTTP drain rather than cancelling XdpApp.
 Both wait for native socket cleanup before callback completion. HTTP/2 is
-cleartext only; pooling and tonic are separate follow-up work.
+cleartext only; TLS and tonic are separate follow-up work.
 
 Writes preserve partial-I/O semantics. `flush()` waits for acknowledgment;
 `close()` flushes then issues write-half FIN while retaining the readable

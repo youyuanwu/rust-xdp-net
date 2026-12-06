@@ -19,10 +19,14 @@ pub use http_local::{BoxError, LocalExecutor};
 
 #[cfg(feature = "http1")]
 mod client;
+#[cfg(feature = "http1")]
+mod pool;
 #[cfg(feature = "http2")]
 pub use client::http2_connect;
 #[cfg(feature = "http1")]
 pub use client::{ClientConfig, Error, XdpHttpClient, http1_connect};
+#[cfg(feature = "http1")]
+pub use pool::{ConnectionPool, PoolConfig, PooledBody};
 
 #[cfg(feature = "http1")]
 pub use http_local::{
