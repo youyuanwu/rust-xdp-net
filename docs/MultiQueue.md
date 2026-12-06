@@ -10,6 +10,9 @@ The remaining active-open failure and readiness gates come before multi-queue
 framework acceptance. Single-queue HTTP/1.1, HTTP/2 and axum through the separate
 `xdp-net-http` crate are verified independently; tonic remains future work.
 See [Design.md](Design.md) for the overall roadmap.
+Shared-uplink filtering and address/attachment ownership are specified separately
+in the proposed [same-NIC design](SameNic.md). Existing workers still require
+dedicated interfaces; same-NIC support does not bypass the remaining gates here.
 
 ## Current evidence
 

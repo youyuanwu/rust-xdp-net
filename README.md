@@ -15,6 +15,9 @@ See the [design](docs/Design.md) for the architecture and the dedicated
 [multi-queue design](docs/MultiQueue.md) for the next milestone.
 The [ARP design](docs/ARP.md) describes bounded reply sharing and neighbor-cache
 ownership.
+The proposed [same-NIC design](docs/SameNic.md) covers selective application-IP
+redirection while Linux retains OS traffic on the same NIC. It is not implemented;
+current constructors and examples still require dedicated interfaces.
 
 ## Workspace
 
