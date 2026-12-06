@@ -51,13 +51,19 @@ jobs:
       - name: Check core without Tokio
         run: cargo clippy -p xdp-net --lib --no-default-features --locked -- -D warnings
 
+      - name: Check HTTP feature boundaries
+        run: |
+          cargo check -p xdp-net-http --no-default-features --locked
+          cargo clippy -p xdp-net-http --all-targets --no-default-features --features http1 --locked -- -D warnings
+          cargo clippy -p xdp-net-http --all-targets --no-default-features --features axum --locked -- -D warnings
+
       - name: Run unprivileged tests
         run: cargo test --workspace --locked
 
       - name: Check API documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p xdp-net --no-deps --features tokio --locked
+        run: cargo doc -p xdp-net -p xdp-net-http --no-deps --features xdp-net/tokio,xdp-net-http/http2,xdp-net-http/axum --locked
 
       - name: Build networking test archive without privileges
         run: cargo run -p xtask --locked -- archive

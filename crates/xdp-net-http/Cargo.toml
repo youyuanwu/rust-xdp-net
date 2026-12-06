@@ -1,0 +1,39 @@
+[package]
+name = "xdp-net-http"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Worker-local HTTP clients and servers for AF_XDP TCP sockets"
+publish = false
+
+[features]
+default = ["http1"]
+http1 = ["dep:xdp-net", "http-local/http1"]
+http2 = ["http1", "http-local/http2"]
+axum = ["http1", "dep:axum", "http-local/axum"]
+
+[dependencies]
+axum = { workspace = true, optional = true }
+bytes.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+http-local = { workspace = true, default-features = false }
+hyper.workspace = true
+xdp-net = { workspace = true, features = ["tokio"], optional = true }
+
+[dev-dependencies]
+anyhow.workspace = true
+clap.workspace = true
+http-body-util.workspace = true
+signal-hook.workspace = true
+smoltcp.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[[example]]
+name = "http_client"
+required-features = ["http1"]
+
+[[example]]
+name = "axum_server"
+required-features = ["axum"]

@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::StreamExt;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, body::Incoming};
 use tower::service_fn;
@@ -24,12 +24,9 @@ pub(super) async fn serve(
 ) -> Result<Report> {
     let accepted = Rc::new(Cell::new(0));
     let connections = accepted.clone();
-    let incoming = stream::try_unfold(listener, move |mut listener| {
-        let connections = connections.clone();
-        async move {
-            let stream = listener.accept().await?;
+    let incoming = xdp_net_http::incoming(listener).inspect(move |result| {
+        if result.is_ok() {
             connections.set(connections.get() + 1);
-            Ok::<_, std::io::Error>(Some((stream, listener)))
         }
     });
     let received = Rc::new(Cell::new(0));
@@ -51,7 +48,7 @@ pub(super) async fn serve(
             Ok::<_, anyhow::Error>(Response::new(Full::<Bytes>::new(body)))
         }
     });
-    http_local::serve(incoming, service)
+    xdp_net_http::serve_incoming(incoming, service)
         .http1_half_close(true)
         .with_graceful_shutdown(shutdown)
         .await
