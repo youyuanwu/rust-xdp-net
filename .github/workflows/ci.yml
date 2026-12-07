@@ -61,10 +61,13 @@ jobs:
       - name: Run unprivileged tests
         run: cargo test --workspace --locked
 
+      - name: Check worker-local gRPC adapter
+        run: cargo clippy -p xdp-net-tonic --all-targets --locked -- -D warnings
+
       - name: Check API documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p xdp-net -p xdp-net-http --no-deps --features xdp-net/tokio,xdp-net-http/http2,xdp-net-http/axum,xdp-net-http/openssl --locked
+        run: cargo doc -p xdp-net -p xdp-net-http -p xdp-net-tonic --no-deps --features xdp-net/tokio,xdp-net-http/http2,xdp-net-http/axum,xdp-net-http/openssl --locked
 
       - name: Build networking test archive without privileges
         run: cargo run -p xtask --locked -- archive

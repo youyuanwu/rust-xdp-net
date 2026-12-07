@@ -7,4 +7,5 @@ mod http;
 mod http_tls;
 mod multi_queue;
 mod raw;
+mod tonic;
 mod udp;

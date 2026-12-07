@@ -1,0 +1,14 @@
+syntax = "proto3";
+package xdp.echo;
+
+message Packet {
+  bytes data = 1;
+  uint32 count = 2;
+}
+
+service Echo {
+  rpc Unary(Packet) returns (Packet);
+  rpc Upload(stream Packet) returns (Packet);
+  rpc Watch(Packet) returns (stream Packet);
+  rpc Chat(stream Packet) returns (stream Packet);
+}

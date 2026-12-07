@@ -41,12 +41,12 @@ use xdp_net_test::{CLIENT, MIB, SERVER, multi_queue, peer, topology};
 
 use super::http::{payload, response_bytes, wait_sockets};
 
-struct Contexts {
-    server: SslAcceptor,
-    client: SslConnector,
+pub(super) struct Contexts {
+    pub(super) server: SslAcceptor,
+    pub(super) client: SslConnector,
 }
 
-fn contexts(alpn: bool) -> Result<Contexts> {
+pub(super) fn contexts(alpn: bool) -> Result<Contexts> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
     let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
     let mut name = X509NameBuilder::new()?;

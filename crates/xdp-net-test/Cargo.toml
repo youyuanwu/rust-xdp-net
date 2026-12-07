@@ -30,8 +30,12 @@ axum.workspace = true
 hyper = { workspace = true, features = ["client", "http2"] }
 hyper-util.workspace = true
 openssl.workspace = true
+prost.workspace = true
 tokio-openssl.workspace = true
 tokio = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["transport"] }
+tonic-prost.workspace = true
+xdp-net-tonic.workspace = true
 
 [[test]]
 name = "networking"
