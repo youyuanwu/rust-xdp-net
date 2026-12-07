@@ -16,8 +16,10 @@ veth reply steering, not physical RSS. Remaining control/failure gates and
 multi-queue framework acceptance are separate from the single-queue axum proof.
 Worker-local HTTP pooling is implemented with Hyper-util-style idle defaults.
 Optional OpenSSL TLS clients/servers now run on the existing worker runtimes,
-including HTTPS pooling, HTTP/2 ALPN and cancellation. Tonic and multi-queue
-framework acceptance remain follow-up work.
+including HTTPS pooling, HTTP/2 ALPN and cancellation. The separate
+`xdp-net-tonic` crate now verifies worker-local unary and all streaming gRPC
+shapes, status/metadata, cancellation, TLS and graceful drain against Linux
+tonic peers. Multi-queue framework acceptance remains follow-up work.
 The dedicated [multi-queue design](MultiQueue.md) defines the proposed
 ownership, steering, control-plane, lifecycle, and acceptance gates.
 The proposed [same-NIC design](SameNic.md) adds a separate userspace IP,
@@ -440,7 +442,9 @@ Applications adapt these streams with `tokio_util::compat::FuturesAsyncReadCompa
 the wrapper's `poll_shutdown` delegates to the same write-half-close operation.
 The separate `xdp-net-http` crate adapts native listeners and dialing to published
 `http-local` for HTTP/1.1, HTTP/2 and optional axum on a LocalSet. Native TCP
-options and automatic RSS/port allocation are unchanged. Tonic remains future work.
+options and automatic RSS/port allocation are unchanged. The separate
+`xdp-net-tonic` crate reuses `http-local`'s Channel/routes and these HTTP/2
+transports. It neither adds native tonic transport threads nor embeds TLS policy.
 
 The reactor caps the socket set at 128 entries, including listener backlog,
 active streams, and closing sockets. An accept reserves its replacement
@@ -614,7 +618,12 @@ Add gates in increasing dependency order:
    streaming bodies, cancellation of an individual stream, and socket/frame
    cleanup against independent Linux peers. `xdp-net-http` exposes public
    HTTP/1.1/HTTP/2 client and server APIs with runnable examples.
-4. tonic unary and streaming gRPC.
+4. Completed for one queue: tonic unary, client/server/bidirectional streaming,
+   preserved status/metadata, peer-observed cancellation, and graceful drain
+   through `xdp-net-tonic`. Generated clients/services interoperate with Linux
+   native tonic transports in both directions, including explicitly supplied
+   OpenSSL transports and `h2` ALPN. Socket/frame cleanup remains required.
+   Multi-queue tonic and bridge-based native tonic transports remain separate.
 
 Worker-local pooling now preserves HTTP/1 body exclusivity and HTTP/2 shared
 request/body ownership, including concurrent dial deduplication.
@@ -738,7 +747,9 @@ DPDK-equivalent performance from functional parity.
    [MultiQueue.md](MultiQueue.md).
 7. Completed for one queue: public HTTP/1.1/HTTP/2 clients, axum routing,
    streaming bodies, cancellation, and graceful drain through `xdp-net-http`.
-   Worker-local pooling and optional OpenSSL TLS are also verified; tonic is follow-up work.
+   Worker-local pooling and optional OpenSSL TLS are also verified.
+   `xdp-net-tonic` now adds single-queue unary/streaming gRPC, cancellation,
+   status/metadata and graceful drain over caller-supplied HTTP/2/TLS transports.
    Multi-queue framework acceptance remains
    independent of these single-queue protocol proofs.
 8. Dedicated-NIC operation, hardware RSS validation, and measured performance

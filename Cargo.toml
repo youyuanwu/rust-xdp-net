@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/xdp-net", "crates/xdp-net-http", "crates/xdp-net-test", "xtask"]
+members = ["crates/xdp-net", "crates/xdp-net-http", "crates/xdp-net-tonic", "crates/xdp-net-test", "xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -22,6 +22,7 @@ libc = "0.2"
 libxdp-sys = { version = "0.2.4", features = ["use_cc_build"] }
 nix = { version = "0.30", features = ["sched", "signal", "user"] }
 openssl = "0.10"
+prost = "0.14"
 rtrb = "0.3"
 serde_json = "1"
 signal-hook = "0.3"
@@ -29,9 +30,12 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
 tokio-openssl = "0.6.5"
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router"] }
+tonic-prost = "0.14"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 xsk-rs = { version = "0.11", features = ["use_cc_build"] }
 xdp-net = { path = "crates/xdp-net" }
 xdp-net-http = { path = "crates/xdp-net-http" }
+xdp-net-tonic = { path = "crates/xdp-net-tonic" }

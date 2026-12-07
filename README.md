@@ -10,7 +10,8 @@ shared-IP/port flow ownership and bounded ARP-reply sharing.
 Opt-in two-queue UDP servers verify the same worker/ARP infrastructure with
 fixed service ports and explicit flow steering.
 Optional OpenSSL TLS clients/servers and HTTP/2 ALPN are verified.
-Multi-queue framework acceptance and tonic remain follow-up work.
+Single-queue unary and streaming gRPC through `xdp-net-tonic` are also verified.
+Multi-queue framework acceptance remains follow-up work.
 See the [design](docs/Design.md) for the architecture and the dedicated
 [multi-queue design](docs/MultiQueue.md) for the next milestone.
 The [ARP design](docs/ARP.md) describes bounded reply sharing and neighbor-cache
@@ -25,7 +26,8 @@ current constructors and examples still require dedicated interfaces.
 | --- | --- |
 | `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP/UDP, optional Tokio application runner |
 | `xdp-net-http` | Worker-local HTTP/1.1 and HTTP/2 clients/servers, pooling, optional axum and OpenSSL TLS |
-| `xdp-net-test` | Test-support library plus raw, TCP, UDP, HTTP/1.1, HTTP/2, and axum integration tests |
+| `xdp-net-tonic` | Worker-local gRPC channels and tonic route serving over caller-supplied HTTP/2 transports |
+| `xdp-net-test` | Test-support library plus raw, TCP, UDP, HTTP, axum, TLS, and gRPC integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
 Integration tests run Rust code in-process with typed readiness/shutdown
@@ -600,7 +602,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 74 cases are defined in
+All 78 cases are defined in
 [the Rust integration target](crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -892,6 +894,32 @@ The two original plain HTTP cases retain the async heartbeat. All fourteen verif
 remaining sockets and final frame ownership. They do not establish multi-queue
 framework support or tonic.
 
+### Worker-local gRPC: 4 cases
+
+The [gRPC cases](crates/xdp-net-test/tests/networking/tonic.rs) use standard
+generated protobuf clients/services. Native clients run against Linux's
+`tonic::transport::Server`; native servers run against Linux's
+`tonic::transport::Channel`. Both directions also run through explicitly
+supplied OpenSSL transports/incoming streams:
+
+- Exact 1 MiB unary and client/server-streaming transfers preserve messages,
+  request/response metadata, gRPC status codes, and error trailer metadata.
+- Bidirectional replies arrive before request EOF; another unary RPC progresses
+  while that stream remains active. The native client retains one TCP socket
+  and the Linux server observes exactly one accepted connection.
+- Dropping a blocked response stream is observed by the peer's stream drop
+  guard; subsequent RPCs succeed on the same connection.
+- A separate graceful server signal arrives while a response is gated. The
+  server future is polled through shutdown and must remain pending while the
+  response gate is closed. Server completion is observed separately from
+  socket cleanup; that exact response and its trailers must complete;
+  native sockets and frame/TX ownership are reclaimed before callback return.
+- TLS peers verify certificate/name, SNI, and `h2` ALPN using the existing
+  OpenSSL adapters, not TLS fields or a provider inside the gRPC layer.
+
+These are single-queue functional proofs, not multi-queue gRPC, physical RSS,
+or performance evidence.
+
 The [Rust capture helper](crates/xdp-net-test/src/capture.rs) checks
 Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
 and retransmission evidence. Capture errors or dropped capture packets fail
@@ -1180,7 +1208,7 @@ The [client](crates/xdp-net-http/examples/http_client.rs) caps response collecti
 at 1 MiB. The [axum server](crates/xdp-net-http/examples/axum_server.rs) caps request
 bodies at 1 MiB; Ctrl+C signals HTTP drain rather than cancelling XdpApp.
 Both wait for native socket cleanup before callback completion. HTTP/2 is
-cleartext or optional OpenSSL TLS; tonic remains separate follow-up work.
+cleartext or optional OpenSSL TLS. Worker-local gRPC is provided separately below.
 
 Writes preserve partial-I/O semantics. `flush()` waits for acknowledgment;
 `close()` flushes then issues write-half FIN while retaining the readable
@@ -1200,6 +1228,112 @@ outstanding packets.
 The two-second orphan-close/reset deadline fails the reactor explicitly on
 expiry. TIME_WAIT entries are reclaimed early rather than implementing full
 2-MSL retention. These are prototype limitations.
+
+### gRPC application APIs
+
+The separate [`xdp-net-tonic`](crates/xdp-net-tonic) crate reuses published
+`http-local`'s local tonic adapters and `xdp-net-http`'s HTTP/2 transport boundary.
+It does not enable tonic's native `transport` feature or choose a TLS provider.
+Linux native tonic transports are enabled only by the interoperability tests.
+
+```toml
+xdp-net-tonic = { path = "crates/xdp-net-tonic" }
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+```
+
+Generated clients use `Client::new(channel)`:
+
+```rust
+let channel = xdp_net_tonic::connect(
+    &worker.reactor, "http://192.0.2.1:50051".parse()?,
+).await?;
+let mut client = MyServiceClient::new(channel);
+let response = client.my_rpc(request).await?;
+```
+
+`connect(&reactor, Uri)` uses native TCP defaults and cleartext HTTP/2.
+It requires an absolute `http` endpoint with a literal IPv4 host and nonzero
+port; HTTP's default port is 80, not an implicit gRPC port 50051.
+Native source-port/RSS allocation remains unchanged.
+`connect_with_transport(connector, Uri)` accepts `Transport` or its closure
+implementation, validates the endpoint before dialing, and always requests
+`HttpVersion::Http2`. `ConnectError<E>` preserves endpoint, connector and
+HTTP handshake errors. RPC failures remain ordinary `tonic::Status` values.
+`Channel::new(connection, endpoint)` accepts an already-handshaken HTTP/2
+connection without starting another driver.
+
+The connector sees the full endpoint URI. The channel supplies its scheme and
+authority to generated RPC method paths; endpoint path/query is not prepended
+to those paths. Channels are worker-local and not `Clone`; returned streaming
+responses can outlive the client. There is no implicit reconnect, retry,
+load balancing, or pool.
+Transport futures and I/O need not be `Send`, but tonic's generated service,
+handler, message, request-stream and response-body bounds are unchanged.
+Use the existing worker LocalSet, not `tokio::spawn`, for native clients.
+
+For a server:
+
+```rust
+let routes = xdp_net_tonic::Routes::new(MyServiceServer::new(service));
+xdp_net_tonic::serve(listener, routes)
+    .with_graceful_shutdown(grpc_shutdown)
+    .await?;
+```
+
+`serve_incoming(incoming, routes)` receives caller-supplied connection results
+and futures-I/O, including TLS. Server protocol handling and tracked task
+lifecycle are inherited from `http-local`, not `tonic::transport::Server`.
+Native tonic endpoint/server transport settings, peer-address/TLS connection
+extensions, and server deadline middleware are not automatically installed.
+Applications may add appropriate service middleware and local future timeouts.
+Setting `grpc-timeout` alone does not install tonic transport's server timeout layer.
+
+For optional OpenSSL, enable `xdp-net-http`'s `openssl` feature in the application
+and pass configured transport infrastructure explicitly:
+
+```rust
+let transport = xdp_net_http::tls::TlsTransport::new(
+    worker.reactor.clone(), xdp_net::tcp::TcpOptions::default(), tls_connector,
+);
+let channel = xdp_net_tonic::connect_with_transport(
+    transport, "https://192.0.2.1:50051".parse()?,
+).await?;
+
+let incoming = xdp_net_http::tls::incoming(
+    listener, tls_acceptor, std::num::NonZeroUsize::new(16).unwrap(),
+);
+xdp_net_tonic::serve_incoming(incoming, routes)
+    .with_graceful_shutdown(grpc_shutdown)
+    .await?;
+```
+
+The connector owns certificate verification/SNI and requires `h2` ALPN.
+The application configures server certificates and ALPN on its acceptor.
+Other transport/TLS providers can implement the same boundary.
+
+Finish/drop RPC futures and streams before waiting for native socket cleanup.
+Use a separate gRPC graceful-shutdown signal and await the server before
+returning an XdpApp callback; XdpApp shutdown instead cancels callbacks.
+No default drain or TLS-handshake deadline is added. Individual HTTP errors
+are logged/isolated; accept errors and task panics remain terminal.
+
+Runnable examples, only on a dedicated test interface:
+
+```sh
+cargo build -p xdp-net-tonic --examples --locked --jobs 1
+sudo -A target/debug/examples/grpc_server server0 --port 50051
+sudo -A target/debug/examples/grpc_client server0 http://192.0.2.1:50051/
+```
+
+The [client](crates/xdp-net-tonic/examples/grpc_client.rs) exercises unary and
+bidirectional RPCs. The [server](crates/xdp-net-tonic/examples/grpc_server.rs)
+offers all four RPC shapes, caps messages/aggregate uploads at 1 MiB of payload,
+and handles Ctrl+C through gRPC drain. Both await native socket cleanup.
+Their [schema](crates/xdp-net-tonic/examples/support/echo.proto) and generated
+client/service code are example/test fixtures, not a public library protocol.
+The checked-in code was generated with tonic-prost-build 0.14 using
+`build_transport(false)` and `bytes(".")`; normal builds and CI need no `protoc`
+or protobuf build script. Applications generate their own service schemas.
 
 ## Development checks
 

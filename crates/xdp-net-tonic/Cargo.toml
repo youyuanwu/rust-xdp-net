@@ -1,0 +1,29 @@
+[package]
+name = "xdp-net-tonic"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Worker-local gRPC clients and servers for AF_XDP TCP sockets"
+publish = false
+
+[dependencies]
+axum.workspace = true
+futures-core.workspace = true
+http-local = { workspace = true, features = ["tonic"] }
+hyper.workspace = true
+tonic.workspace = true
+xdp-net = { workspace = true, features = ["tokio"] }
+xdp-net-http = { workspace = true, features = ["http2"] }
+
+[dev-dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+prost.workspace = true
+signal-hook.workspace = true
+smoltcp.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tonic-prost.workspace = true
+tracing-subscriber.workspace = true
