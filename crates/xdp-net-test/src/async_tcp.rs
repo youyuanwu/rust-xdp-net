@@ -191,6 +191,9 @@ async fn serve(handle: &ReactorHandle, control: Control, mode: Mode) -> Result<R
         .events
         .send(Event::Ready)
         .context("readiness receiver closed")?;
+    if mode == Mode::Http {
+        return super::http::serve(listener, stopped).await;
+    }
     loop {
         tokio::select! {
             () = &mut stopped => {
@@ -199,13 +202,7 @@ async fn serve(handle: &ReactorHandle, control: Control, mode: Mode) -> Result<R
             result = listener.accept() => {
                 let stream = result?;
                 accepted += 1;
-                tasks.spawn_local(async move {
-                    if mode == Mode::Http {
-                        super::http::connection(stream).await.map(|bytes| (bytes, false))
-                    } else {
-                        echo(stream).await
-                    }
-                });
+                tasks.spawn_local(echo(stream));
             }
             result = tasks.join_next(), if !tasks.is_empty() => {
                 let (bytes, reset) = result.context("connection task missing")?.context("connection task panicked")??;

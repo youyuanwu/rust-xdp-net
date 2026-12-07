@@ -6,9 +6,14 @@ TCP, bounded ARP-reply fan-out, and opt-in RSS-aware client ports are implemente
 Explicit fixed-port UDP servers also use these workers and ARP endpoints.
 Fixed-peer UDP clients now have their own RSS policy and shared UDP reservations.
 Active opens pass deterministic two-worker reply steering, not physical RSS.
-The remaining active-open failure and readiness gates come before axum,
-HTTP/2, or tonic.
+The remaining active-open failure and readiness gates come before multi-queue
+framework acceptance. Single-queue HTTP/1.1, HTTP/2 and axum through the separate
+`xdp-net-http` crate and worker-local gRPC through `xdp-net-tonic` are verified
+independently. Multi-queue tonic remains future acceptance work.
 See [Design.md](Design.md) for the overall roadmap.
+Shared-uplink filtering and address/attachment ownership are specified separately
+in the proposed [same-NIC design](SameNic.md). Existing workers still require
+dedicated interfaces; same-NIC support does not bypass the remaining gates here.
 
 ## Current evidence
 
@@ -726,8 +731,9 @@ turning the integration suite into an unbounded sleep.
    Shared port reservations and opt-in RSS-aware active opens now pass eight
    simultaneous Linux-peer connections with deterministic reverse steering.
 5. Fatal producer/consumer ARP disconnection now passes with live TCP/UDP flows.
-   Complete active-open failure-under-traffic and readiness/map-publication gates. Only then resume
-   axum, HTTP/2, and tonic integration.
+   Complete active-open failure-under-traffic and readiness/map-publication gates
+   before multi-queue framework acceptance. Single-queue HTTP/1.1, HTTP/2 and
+   axum and worker-local gRPC proofs do not replace those ownership gates.
 6. Separately validate native-NIC RSS and benchmark scaling. Report throughput,
    latency, CPU including idle use, memory, and drops against a matched
    single-queue/kernel baseline.
