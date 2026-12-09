@@ -8,19 +8,29 @@ publish = false
 
 [features]
 default = ["http1"]
-http1 = ["dep:xdp-net", "dep:tokio", "dep:tracing", "http-local/http1"]
+http1 = [
+    "dep:bytes",
+    "dep:futures-core",
+    "dep:futures-io",
+    "dep:futures-util",
+    "dep:hyper",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:xdp-net",
+    "http-local/http1",
+]
 http2 = ["http1", "http-local/http2"]
 axum = ["http1", "dep:axum", "http-local/axum"]
 openssl = ["http1", "dep:openssl", "dep:tokio-openssl", "dep:tokio-util"]
 
 [dependencies]
 axum = { workspace = true, optional = true }
-bytes.workspace = true
-futures-core.workspace = true
-futures-io.workspace = true
-futures-util.workspace = true
+bytes = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
+futures-io = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 http-local = { workspace = true, default-features = false }
-hyper.workspace = true
+hyper = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["sync"] }
 tokio-openssl = { workspace = true, optional = true }
