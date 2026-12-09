@@ -214,6 +214,7 @@ pub struct Stats {
     pub arp_targets: HashSet<Ipv4Addr>,
     pub arp_requests_by_target: HashMap<Ipv4Addr, u64>,
     pub tcp_packets: u64,
+    pub tcp_fins: HashMap<u16, u64>,
     pub tcp_destinations: HashSet<(Ipv4Addr, [u8; 6])>,
     pub udp_packets: u64,
     pub udp_destinations: HashSet<(Ipv4Addr, [u8; 6])>,
@@ -309,6 +310,10 @@ impl Stats {
             self.zero_windows += 1;
         }
         let length = tcp.len() - tcp_header;
+        if packet[12..16] == SERVER.octets() && tcp[13] & 1 != 0 {
+            let port = u16::from_be_bytes(tcp[2..4].try_into()?);
+            *self.tcp_fins.entry(port).or_default() += 1;
+        }
         if packet[12..16] == SERVER.octets() && length > 0 {
             let port = u16::from_be_bytes(tcp[2..4].try_into()?);
             let sequence = u32::from_be_bytes(tcp[4..8].try_into()?);

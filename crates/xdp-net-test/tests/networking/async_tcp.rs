@@ -238,6 +238,45 @@ fn shutdown_wakes_pending_accept() -> Result<()> {
 }
 
 #[test]
+fn lost_final_acks_retransmit_and_reclaim_sockets() -> Result<()> {
+    with_echo(|network, server| {
+        let mut stream = peer::connect()?;
+        let port = stream.local_addr()?.port();
+        stream.write_all(b"close-retry")?;
+        let mut reply = [0; 11];
+        stream.read_exact(&mut reply)?;
+        ensure!(&reply == b"close-retry", "incorrect echo before close");
+
+        let mut impairment = peer::Impairment::new("acks")?;
+        stream.shutdown(Shutdown::Write)?;
+        ensure!(stream.read(&mut reply[..1])? == 0, "missing server FIN");
+        let started = Instant::now();
+        loop {
+            let drops = impairment.stats()?.1;
+            if drops >= 2 {
+                ensure!(drops == 2, "expected two final ACK drops, got {drops}");
+                break;
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(5),
+                "missing final ACK drops"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        impairment.finish()?;
+        peer::transfer(b"unrelated-flow", 4096, false)?;
+        let report = server.finish()?;
+        ensure!(
+            report.accepted == 2 && report.closed == 2 && report.resets == 0,
+            "unexpected close recovery: {report:?}"
+        );
+        network
+            .capture()
+            .wait(|stats| stats.tcp_fins.get(&port).is_some_and(|count| *count >= 3))
+    })
+}
+
+#[test]
 fn ingress_flood_fairness() -> Result<()> {
     with_echo(|_network, _server| {
         let mut flood = peer::Flood::start()?;
