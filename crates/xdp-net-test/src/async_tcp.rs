@@ -26,6 +26,7 @@ use xdp_net::{
 };
 
 const MIB: usize = 1024 * 1024;
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const OPTIONS: TcpOptions = TcpOptions {
     buffer_size: 4096,
     timeout: Some(Duration::from_secs(10)),
@@ -76,7 +77,7 @@ async fn run_local(mode: Mode, control: Option<Control>) -> Result<Report> {
         }
     };
     if mode != Mode::Shutdown {
-        timeout(Duration::from_secs(3), async {
+        timeout(CLEANUP_TIMEOUT, async {
             while handle.socket_count() != 0 {
                 tokio::task::yield_now().await;
             }

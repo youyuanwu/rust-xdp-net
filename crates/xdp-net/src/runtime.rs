@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use smoltcp::{
     iface::{Interface, PollIngressSingleResult, SocketHandle, SocketSet},
     socket::{
@@ -25,11 +25,13 @@ use crate::tcp::{PortRegistry, RssConfig};
 use crate::{Counters, FrameCounts, POOL_SIZE, RING_SIZE, XdpDevice, arp::ArpStats};
 
 pub(crate) const MAX_SOCKETS: usize = 128;
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+const RESET_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct Orphan {
     handle: SocketHandle,
     deadline: Instant,
+    resetting: bool,
 }
 
 pub(crate) struct Shared {
@@ -144,9 +146,19 @@ impl Shared {
         } else {
             socket.close();
         }
+        let resetting = socket.state() == State::Closed;
+        let timeout = if resetting {
+            RESET_TIMEOUT
+        } else {
+            socket
+                .timeout()
+                .map(|timeout| Duration::from_micros(timeout.total_micros()))
+                .unwrap_or(DEFAULT_CLOSE_TIMEOUT)
+        };
         self.orphans.push(Orphan {
             handle,
-            deadline: Instant::now() + CLOSE_TIMEOUT,
+            deadline: Instant::now() + timeout,
+            resetting,
         });
     }
 
@@ -227,23 +239,60 @@ impl Shared {
     }
 
     pub(crate) fn reap(&mut self) -> Result<()> {
-        let mut expired = false;
+        self.reap_at(Instant::now())
+    }
+
+    pub(crate) fn reap_at(&mut self, now: Instant) -> Result<()> {
+        let mut expired = None;
         for index in (0..self.orphans.len()).rev() {
-            let orphan = &self.orphans[index];
+            let orphan = &mut self.orphans[index];
             let socket = self.sockets.get_mut::<tcp::Socket>(orphan.handle);
             if socket.state() == State::TimeWait
                 || (socket.state() == State::Closed && socket.remote_endpoint().is_none())
             {
+                // Egress can time out TCP and submit its reset before reaping sees CLOSED.
+                if socket.state() == State::Closed
+                    && !orphan.resetting
+                    && let Some(lease) = self.port_leases.get(&orphan.handle)
+                {
+                    lease.hold_until(now + REUSE_DELAY);
+                }
                 let handle = self.orphans.swap_remove(index).handle;
                 self.remove_socket(handle);
-            } else {
-                expired |= Instant::now() >= orphan.deadline;
+            } else if !orphan.resetting
+                && (socket.state() == State::Closed || now >= orphan.deadline)
+            {
+                eprintln!(
+                    "queue {}: TCP close did not complete gracefully; resetting {:?} -> {:?} (state={}, send_queue={}, recv_queue={})",
+                    self.queue_id,
+                    socket.local_endpoint(),
+                    socket.remote_endpoint(),
+                    socket.state(),
+                    socket.send_queue(),
+                    socket.recv_queue(),
+                );
+                socket.abort();
+                orphan.resetting = true;
+                orphan.deadline = now + RESET_TIMEOUT;
+                if let Some(lease) = self.port_leases.get(&orphan.handle) {
+                    lease.hold_until(orphan.deadline + REUSE_DELAY);
+                }
+            } else if now >= orphan.deadline {
+                expired = Some(format!(
+                    "queue={}, handle={:?}, state={}, local={:?}, remote={:?}, send_queue={}, recv_queue={}",
+                    self.queue_id,
+                    orphan.handle,
+                    socket.state(),
+                    socket.local_endpoint(),
+                    socket.remote_endpoint(),
+                    socket.send_queue(),
+                    socket.recv_queue(),
+                ));
             }
         }
-        ensure!(
-            !expired,
-            "TCP orphan did not finish closing within two seconds"
-        );
+        if let Some(details) = expired {
+            anyhow::bail!("TCP reset was not submitted within two seconds: {details}");
+        }
         Ok(())
     }
 }
@@ -524,7 +573,7 @@ impl Reactor {
     /// Run until shutdown, returning the device for final ownership/statistics checks.
     ///
     /// This continuously polls and cooperatively yields; idle CPU use is intentional.
-    /// Device and close-timeout failures stop the reactor and wake all pending I/O.
+    /// Device and reset-submission failures stop the reactor and wake pending I/O.
     /// Shutdown waits for TX reclamation without a deadline. Drop this future
     /// directly or abort its spawned task to cancel; dropping a JoinHandle only detaches.
     /// Dropping/cancelling this future also wakes sockets, but cannot flush packets.
@@ -629,10 +678,11 @@ mod tests {
         shared.reap().unwrap();
         assert_eq!(shared.sockets.iter().count(), 1);
         shared.orphans[0].deadline = Instant::now() - Duration::from_secs(1);
-        assert!(
-            shared.reap().is_err(),
-            "unsent resets must not be silently discarded"
-        );
+        assert!(shared.reap().is_err());
+        let socket = shared.sockets.get::<tcp::Socket>(handle);
+        assert_eq!(socket.state(), State::Closed);
+        assert!(socket.remote_endpoint().is_some());
+        assert_eq!(shared.sockets.iter().count(), 1);
     }
 
     #[cfg(feature = "test-util")]
