@@ -116,12 +116,12 @@ byte-buffer-backed `Send` stream handles to external runtimes. Real sockets and
 UMEM remain queue-local. Services bind on every selected worker; clients still
 use native RSS-aware source ports. This is a copying compatibility path, not
 connection migration or cross-queue packet forwarding. See the
-[bridge usage and bounds](../README.md#tcp-bridge-for-external-runtimes).
+[bridge usage and bounds](Reference.md#tcp-bridge-for-external-runtimes).
 The shared control handle also offers single-queue UDP binds and fixed-peer
 clients with native UDP-specific RSS selection. UDP receive overflow is counted
 at the bridge, and peer metadata/filtering and datagram boundaries are preserved.
 Ordinary multi-queue binds remain guarded; no merged UDP server or reply-routing
-token is added. See [UDP bridge semantics](../README.md#udp-bridge-for-external-runtimes).
+token is added. See [UDP bridge semantics](Reference.md#udp-bridge-for-external-runtimes).
 
 ### Opt-in UDP service contract
 
