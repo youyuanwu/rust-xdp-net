@@ -76,6 +76,10 @@ namespaces/veths, including native-XDP/copy-mode multi-queue cases, not the runn
 uplink. Missing kernel capabilities fail explicitly rather than skipping tests.
 Physical-NIC RSS and zero-copy validation remain separate deployment gates.
 
+Dependabot groups weekly version updates for workspace Cargo dependencies,
+the pinned Rust toolchain, and GitHub Actions into one pull request;
+see its [configuration](../.github/dependabot.yml).
+
 ## Application runner
 
 Enable the optional `xdp-net/tokio` feature for
