@@ -17,6 +17,71 @@
 //! an XdpApp callback. XdpApp shutdown cancels work rather than draining gRPC.
 //! There is no implicit drain deadline, retry, reconnect, or connection pool.
 //! Configure tracing to observe connection errors.
+//!
+//! Native sockets require a dedicated interface, AF_XDP/BPF privileges, and a
+//! userspace IPv4 address not assigned to Linux; never use the host's uplink.
+//! Call these functions inside an [`XdpApp::run`](xdp_net::XdpApp::run) callback.
+//! The `protocol` and `service` modules below are the generated protobuf types and
+//! service implementation from the [echo examples].
+//!
+//! [echo examples]: https://github.com/youyuanwu/rust-xdp-net/tree/main/crates/xdp-net-tonic/examples/support
+//!
+//! # gRPC server
+//!
+//! Supply a separate shutdown future to drain active RPCs:
+//!
+//! ```no_run
+//! # mod protocol { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/support/xdp.echo.rs")); }
+//! # mod service { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/support/server.rs")); }
+//! use protocol::echo_server::EchoServer;
+//! use service::EchoService;
+//! use xdp_net::{WorkerContext, tcp::{TcpListener, TcpOptions}};
+//! use xdp_net_tonic::Routes;
+//!
+//! async fn server(
+//!     worker: WorkerContext,
+//!     shutdown: impl std::future::Future<Output = ()>,
+//! ) -> anyhow::Result<()> {
+//!     let listener = TcpListener::bind(&worker.reactor, 50051, 8, TcpOptions::default())?;
+//!     let routes = Routes::new(EchoServer::new(EchoService));
+//!     xdp_net_tonic::serve(listener, routes)
+//!         .with_graceful_shutdown(shutdown)
+//!         .await?;
+//!     while worker.reactor.socket_count() != 0 {
+//!         tokio::task::yield_now().await;
+//!     }
+//!     Ok(())
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! # gRPC client
+//!
+//! Pass the local channel to a generated tonic client:
+//!
+//! ```no_run
+//! # mod protocol { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/support/xdp.echo.rs")); }
+//! use protocol::{Packet, echo_client::EchoClient};
+//! use xdp_net::WorkerContext;
+//!
+//! async fn client(worker: WorkerContext) -> anyhow::Result<()> {
+//!     let channel = xdp_net_tonic::connect(
+//!         &worker.reactor, "http://192.0.2.2:50051".parse()?,
+//!     ).await?;
+//!     let mut client = EchoClient::new(channel);
+//!     let reply = client.unary(Packet {
+//!         data: "hello".into(),
+//!         count: 1,
+//!     }).await?.into_inner();
+//!     println!("{}", String::from_utf8_lossy(&reply.data));
+//!     drop(client);
+//!     while worker.reactor.socket_count() != 0 {
+//!         tokio::task::yield_now().await;
+//!     }
+//!     Ok(())
+//! }
+//! # fn main() {}
+//! ```
 
 use std::{fmt, io};
 

@@ -191,7 +191,7 @@ smoltcp interface, without changing Linux routing or NIC configuration.
 Isolated routed-peer cases verify off-subnet single-queue and RSS-aware
 two-worker active opens, gateway ARP/Ethernet delivery, exact 1 MiB transfers,
 and cleanup. A configured default route does not replace directly connected
-delivery or the RSS deployment contract. See [gateway routing](../README.md#gateway-routing).
+delivery or the RSS deployment contract. See [gateway routing](Reference.md#gateway-routing).
 
 ARP sharing now requires queue-zero ingress and uses one preallocated lock-free
 SPSC ring per nonzero worker, rather than a channel mesh. Unexpected-queue ARP
@@ -660,7 +660,7 @@ features, not prerequisites for the initial TCP milestone.
 Single-queue UDP now uses the existing smoltcp interface/reactor, dynamic ARP,
 and optional gateway. Its independent packet/byte bounds, datagram semantics,
 immediate close/drop, and Linux-peer evidence are described in the
-[README](../README.md#single-queue-udp). Explicit fixed-port servers additionally
+[usage reference](Reference.md#single-queue-udp). Explicit fixed-port servers additionally
 opt in through `UdpSocket::bind_server` on every worker, retaining a documented
 stable-steering/reply-ownership contract rather than a reply token. Two-worker
 on-link/routed delivery and receive-pressure isolation now pass; see
