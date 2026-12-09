@@ -78,7 +78,7 @@ does not expose native RSS.
 Use a dedicated interface, never the host uplink. The userspace address must
 remain unassigned to the kernel. This policy installs no NIC settings, steering
 rules, routes, or gateway. Configure an optional userspace default gateway
-separately with `XdpApp::gateway`; see [gateway routing](../README.md#gateway-routing).
+separately with `XdpApp::gateway`; see [gateway routing](Reference.md#gateway-routing).
 For routed traffic, hash the remote TCP/IP endpoints, not the gateway address.
 ARP for the gateway must still enter queue zero.
 Existing single-queue `connect` behavior remains unchanged without RSS opt-in.

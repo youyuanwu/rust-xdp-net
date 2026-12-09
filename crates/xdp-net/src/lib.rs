@@ -1,7 +1,75 @@
 //! Queue-local AF_XDP copy-mode packet I/O with bounded frame ownership.
 //!
 //! These sockets install libxdp's redirect program. Use dedicated test interfaces,
-//! not interfaces carrying the host's network connection.
+//! not interfaces carrying the host's network connection. The userspace IPv4
+//! address must not be assigned to Linux. Running requires AF_XDP/BPF privileges.
+//!
+//! Enable `tokio` for `XdpApp`, which runs a reactor and Tokio LocalSet per
+//! queue. TCP streams implement [`futures_io::AsyncRead`] and
+//! [`futures_io::AsyncWrite`]; keep sockets on their owning worker.
+//!
+//! # TCP server
+//!
+//! A sequential echo server on queue zero:
+//!
+//! ```no_run
+//! # #[cfg(feature = "tokio")]
+//! # fn main() -> anyhow::Result<()> {
+//! use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+//! use xdp_net::{XdpApp, tcp::{TcpListener, TcpOptions}};
+//!
+//! XdpApp::new("dedicated0", "192.0.2.2/24".parse().unwrap())
+//!     .run(|worker| async move {
+//!         let mut listener =
+//!             TcpListener::bind(&worker.reactor, 8000, 8, TcpOptions::default())?;
+//!         loop {
+//!             let mut stream = listener.accept().await?;
+//!             let mut buffer = [0; 1024];
+//!             loop {
+//!                 let n = stream.read(&mut buffer).await?;
+//!                 if n == 0 {
+//!                     break;
+//!                 }
+//!                 stream.write_all(&buffer[..n]).await?;
+//!             }
+//!             stream.close().await?;
+//!         }
+//!     })
+//! # }
+//! # #[cfg(not(feature = "tokio"))]
+//! # fn main() {}
+//! ```
+//!
+//! # TCP client
+//!
+//! Run on a separate dedicated interface/host with its own userspace address:
+//!
+//! ```no_run
+//! # #[cfg(feature = "tokio")]
+//! # fn main() -> anyhow::Result<()> {
+//! use futures_util::io::{AsyncReadExt, AsyncWriteExt};
+//! use xdp_net::{XdpApp, tcp::{TcpOptions, TcpStream}};
+//!
+//! XdpApp::new("dedicated0", "192.0.2.3/24".parse().unwrap())
+//!     .run(|worker| async move {
+//!         let mut stream = TcpStream::connect(
+//!             &worker.reactor, "192.0.2.2:8000".parse()?, TcpOptions::default(),
+//!         ).await?;
+//!         stream.write_all(b"hello").await?;
+//!         let mut reply = [0; 5];
+//!         stream.read_exact(&mut reply).await?;
+//!         assert_eq!(&reply, b"hello");
+//!         stream.close().await?;
+//!         drop(stream);
+//!         while worker.reactor.socket_count() != 0 {
+//!             tokio::task::yield_now().await;
+//!         }
+//!         Ok(())
+//!     })
+//! # }
+//! # #[cfg(not(feature = "tokio"))]
+//! # fn main() {}
+//! ```
 
 #[cfg(feature = "tokio")]
 pub mod app;
