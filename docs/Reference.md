@@ -609,7 +609,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 78 cases are defined in
+All 79 cases are defined in
 [the Rust integration target](../crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](../crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -830,7 +830,7 @@ Neighbor expiry, transient ARP overflow recovery, and fatal disconnection with
 live TCP/UDP flows are verified. Active-open failure under traffic, readiness/map
 publication ownership, and physical RSS remain.
 
-### Async TCP: 15 cases
+### Async TCP: 16 cases
 
 The futures-io TCP sockets run alongside their reactor on Tokio LocalSet:
 
@@ -842,6 +842,9 @@ The futures-io TCP sockets run alongside their reactor on Tokio LocalSet:
 - Actual 40 ms client-egress delay, verified with qdisc counters and timing.
 - Dropped client ACKs with nonzero qdisc drops and captured smoltcp
   retransmission, followed by exact-once delivery.
+- Exactly two dropped final ACKs, followed by restored delivery, require at
+  least three captured FIN transmissions, continued unrelated TCP traffic,
+  and complete socket/frame reclamation without a reactor failure.
 - Active TCP open to a Linux echo server with another exact 1 MiB transfer.
 - A two-second smoltcp connection timeout with TCP replies blocked and ARP
   still enabled.
@@ -1232,9 +1235,17 @@ returns the device for final checks. Failure/shutdown with live sockets wakes
 pending operations with `BrokenPipe`; reactor cancellation cannot flush
 outstanding packets.
 
-The two-second orphan-close/reset deadline fails the reactor explicitly on
-expiry. TIME_WAIT entries are reclaimed early rather than implementing full
-2-MSL retention. These are prototype limitations.
+Dropped streams retain the configured TCP timeout as their graceful-close
+budget; disabling TCP timeouts still leaves a ten-second drop budget. FIN
+retransmissions can back off within that budget. Expiry logs a diagnostic and
+resets only the expired connection, without stopping unrelated traffic.
+The socket and port stay owned until reset submission, which has a separate
+two-second deadline. Failure to submit the reset still fails the reactor,
+with queue, socket state/endpoints, and queued byte counts in the error.
+Completed graceful-close paths also preserve the port reuse guard when TCP
+times out and submits its reset within one egress poll, before cleanup runs.
+TIME_WAIT entries are reclaimed early rather than implementing full 2-MSL
+retention; this remains a prototype limitation.
 
 ### gRPC application APIs
 

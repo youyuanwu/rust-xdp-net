@@ -28,6 +28,8 @@ pub type RssConfig = crate::rss::RssConfig<crate::protocol::Tcp>;
 #[derive(Clone, Copy, Debug)]
 pub struct TcpOptions {
     pub buffer_size: usize,
+    /// TCP inactivity timeout and graceful-close budget after drop.
+    /// `None` disables the TCP timeout but retains a ten-second drop budget.
     pub timeout: Option<Duration>,
 }
 
@@ -687,6 +689,138 @@ mod tests {
             TcpListener::bind(&other.reactor, port, 1, TcpOptions::default()),
             Err(error) if error.kind() == io::ErrorKind::AddrInUse
         ));
+    }
+
+    #[test]
+    fn stack_timeout_and_reset_submission_preserve_the_port_hold() {
+        let ports = PortRegistry::default();
+        let mut network = TestNetwork::with_ports(0, ports.clone());
+        let (client, server) = network.pair();
+        for _ in 0..5 {
+            network.tick();
+        }
+        let handle = client.handle;
+        let port = client.local_addr().unwrap().port();
+        {
+            let mut shared = network.reactor.shared.borrow_mut();
+            shared
+                .sockets
+                .get_mut::<tcp::Socket>(handle)
+                .set_timeout(Some(StackDuration::from_secs(1)));
+            shared
+                .sockets
+                .get_mut::<tcp::Socket>(server.handle)
+                .set_timeout(None);
+        }
+        drop(client);
+        {
+            let mut shared = network.reactor.shared.borrow_mut();
+            let Shared {
+                interface, sockets, ..
+            } = &mut *shared;
+            interface.poll_egress(
+                StackInstant::from_millis(network.millis + 1),
+                &mut network.device,
+                sockets,
+            );
+            assert_eq!(sockets.get::<tcp::Socket>(handle).state(), State::FinWait1);
+            interface.poll_egress(
+                StackInstant::from_millis(network.millis + 2001),
+                &mut network.device,
+                sockets,
+            );
+            let socket = sockets.get::<tcp::Socket>(handle);
+            assert_eq!(socket.state(), State::Closed);
+            assert!(socket.remote_endpoint().is_none());
+            assert!(shared.port_leases.contains_key(&handle));
+            shared
+                .reap_at(Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            assert!(shared.sockets.iter().all(|(stored, _)| stored != handle));
+            assert!(!shared.port_leases.contains_key(&handle));
+        }
+        assert!(matches!(
+            ports.listen(7, port),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse
+        ));
+    }
+
+    #[test]
+    fn expired_close_preserves_other_streams_and_reset_ownership() {
+        for (timeout, budget) in [
+            (Some(StackDuration::from_secs(1)), Duration::from_secs(1)),
+            (None, Duration::from_secs(10)),
+        ] {
+            let mut network = TestNetwork::new();
+            let (mut client, server) = network.pair();
+            let (mut live_client, mut live_server) = network.pair();
+            let handle = server.handle;
+            let port = server.local_addr().unwrap().port();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                Pin::new(&mut client).poll_close(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            for _ in 0..5 {
+                network.tick();
+            }
+            network
+                .reactor
+                .shared
+                .borrow_mut()
+                .sockets
+                .get_mut::<tcp::Socket>(handle)
+                .set_timeout(timeout);
+            drop(server);
+            let now = Instant::now();
+            {
+                let mut shared = network.reactor.shared.borrow_mut();
+                shared.reap_at(now + budget / 2).unwrap();
+                assert_eq!(
+                    shared.sockets.get::<tcp::Socket>(handle).state(),
+                    State::LastAck
+                );
+                shared
+                    .reap_at(now + budget + Duration::from_millis(1))
+                    .unwrap();
+                shared
+                    .reap_at(now + budget + Duration::from_secs(1))
+                    .unwrap();
+                let socket = shared.sockets.get::<tcp::Socket>(handle);
+                assert_eq!(socket.state(), State::Closed);
+                assert!(socket.remote_endpoint().is_some());
+                assert!(shared.port_leases.contains_key(&handle));
+                assert_eq!(shared.sockets.iter().count(), 4);
+                shared.check().unwrap();
+            }
+            network.tick();
+            assert!(
+                network
+                    .reactor
+                    .shared
+                    .borrow()
+                    .sockets
+                    .iter()
+                    .all(|(stored, _)| stored != handle)
+            );
+            assert!(matches!(
+                TcpListener::bind(&network.reactor, port, 1, TcpOptions::default()),
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse
+            ));
+            assert!(matches!(
+                Pin::new(&mut live_client).poll_write(&mut cx, b"alive"),
+                Poll::Ready(Ok(5))
+            ));
+            for _ in 0..5 {
+                network.tick();
+            }
+            let mut reply = [0; 5];
+            assert!(matches!(
+                Pin::new(&mut live_server).poll_read(&mut cx, &mut reply),
+                Poll::Ready(Ok(5))
+            ));
+            assert_eq!(&reply, b"alive");
+        }
     }
 
     #[test]

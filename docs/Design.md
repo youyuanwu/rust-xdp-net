@@ -454,13 +454,19 @@ direction and are individually capped at 1 MiB.
 
 Dropped streams enter bounded graceful close, while cancelled connects and
 dropped listeners abort. Closed sockets with a pending RST are retained until
-smoltcp submits the reset. A two-second close/reset deadline fails the reactor
-explicitly rather than silently losing ownership. Reactor-owned port leases
-remain reserved through socket cleanup. XdpApp shares one port registry across
-workers. The dedicated [RSS-aware active-open design](RSS.md) owns the port
+smoltcp submits the reset. Graceful close uses the configured TCP timeout,
+or ten seconds when TCP timeouts are disabled, so FIN retransmissions can back
+off normally. Expiry logs and resets only that connection, preserving other
+streams and its port reuse guard. Reset submission has a separate two-second
+deadline; failure still stops the reactor rather than losing ownership.
+Reactor-owned port leases remain reserved through socket cleanup. Completed
+graceful-close paths retain the reuse guard even if TCP times out and submits
+its reset within one egress poll, before cleanup observes the closed socket.
+XdpApp shares one port registry across workers. The dedicated
+[RSS-aware active-open design](RSS.md) owns the port
 reservation, hold-down, and reply-placement contracts. TIME_WAIT sockets are
-reaped early with a port reuse guard; full TIME_WAIT/2-MSL handling and refined
-per-connection close-timeout policy remain production-readiness work.
+reaped early with a port reuse guard; full TIME_WAIT/2-MSL handling remains
+production-readiness work.
 
 The application normally drops listeners, closes/drops streams, and waits for
 zero sockets before requesting shutdown. Shutdown with live sockets or a
