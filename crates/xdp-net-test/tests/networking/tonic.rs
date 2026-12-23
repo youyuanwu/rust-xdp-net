@@ -34,15 +34,17 @@ use tokio::{
 use tokio_openssl::SslStream;
 use tonic::{Request, Response, Status, Streaming, transport::Endpoint};
 use xdp_net::{
-    XdpApp,
+    PollMode, XdpApp,
+    bridge::XdpBridge,
     tcp::{TcpListener, TcpOptions},
 };
 use xdp_net_http::tls::{self, TlsAcceptor, TlsConnector, TlsTransport};
 use xdp_net_test::{CLIENT, MIB, SERVER, multi_queue, topology};
+use xdp_net_tonic::bridge::{BridgeConnector, BridgeIncoming, BridgeTransport};
 
 use super::{
     http::{payload, wait_sockets},
-    http_tls::contexts,
+    http_tls::{contexts, contexts_with_client_alpn},
 };
 
 type Replies = Pin<Box<dyn Stream<Item = Result<Packet, Status>> + Send>>;
@@ -410,6 +412,182 @@ async fn linux_channel(tls: Option<SslConnector>) -> Result<tonic::transport::Ch
             .connect()
             .await?)
     }
+}
+
+fn with_bridge<F: Future<Output = Result<()>>>(
+    run: impl FnOnce(XdpBridge, xdp_net::ShutdownHandle) -> F,
+) -> Result<()> {
+    topology(false, |network| {
+        let bridge = XdpBridge::new([0])?;
+        let workers = bridge.clone();
+        network.with_app(
+            XdpApp::new("server0", Ipv4Cidr::new(SERVER, 24)).poll_mode(PollMode::Interrupt),
+            move |worker| {
+                let bridge = workers.clone();
+                async move { bridge.run(worker).await }
+            },
+            |shutdown| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(20), async {
+                        bridge.wait_ready().await?;
+                        run(bridge, shutdown.clone()).await
+                    })
+                    .await
+                    .context("tonic bridge deadline")?
+                })?;
+                drop(runtime);
+                shutdown.request();
+                Ok(())
+            },
+        )?;
+        ensure!(
+            multi_queue::tcp_program_id(network)?.is_none(),
+            "bridge left XDP attached"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn bridge_incoming_ends_after_one_terminal_error() -> Result<()> {
+    use futures_util::StreamExt;
+    with_bridge(|bridge, shutdown| async move {
+        let mut incoming =
+            BridgeIncoming::new(bridge.listen(8000, 1, TcpOptions::default()).await?);
+        shutdown.request();
+        ensure!(
+            matches!(incoming.next().await, Some(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "missing terminal bridge error"
+        );
+        ensure!(
+            incoming.next().await.is_none(),
+            "repeated terminal accept error"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn bridge_connector_to_linux_server() -> Result<()> {
+    bridge_client(false)
+}
+
+#[test]
+fn bridge_tls_transport_to_linux_server() -> Result<()> {
+    bridge_client(true)
+}
+
+fn bridge_client(encrypted: bool) -> Result<()> {
+    with_bridge(|bridge, _| async move {
+        let listener = tokio::net::TcpListener::bind((CLIENT, 8001)).await?;
+        let tls = encrypted
+            .then(|| contexts_with_client_alpn(true, Some(b"\x02h2")))
+            .transpose()?;
+        let acceptor = tls.as_ref().map(|tls| tls.server.clone());
+        let incoming = stream::unfold((listener, acceptor), |(listener, tls)| async move {
+            let result = accept_linux(&listener, &tls)
+                .await
+                .map_err(io::Error::other);
+            Some((result, (listener, tls)))
+        });
+        let connect = async move {
+            if let Some(tls) = tls {
+                let connector = tonic_tls::openssl::TlsConnector::new(
+                    BridgeTransport::new(bridge),
+                    tls.client,
+                    "xdp.test".into(),
+                );
+                Endpoint::from_static("https://192.0.2.1:8001")
+                    .connect_with_connector(connector)
+                    .await
+            } else {
+                Endpoint::from_static("http://192.0.2.1:8001")
+                    .connect_with_connector(BridgeConnector::new(bridge))
+                    .await
+            }
+            .map_err(anyhow::Error::from)
+        };
+        bridge_rpcs(incoming, connect, false).await
+    })
+}
+
+#[test]
+fn bridge_incoming_from_linux_client() -> Result<()> {
+    bridge_server(false)
+}
+
+#[test]
+fn bridge_tls_incoming_from_linux_client() -> Result<()> {
+    bridge_server(true)
+}
+
+fn bridge_server(encrypted: bool) -> Result<()> {
+    with_bridge(|bridge, _| async move {
+        let listener = bridge.listen(8000, 4, TcpOptions::default()).await?;
+        let incoming = BridgeIncoming::new(listener);
+        if encrypted {
+            let tls = contexts(true)?;
+            let incoming = tonic_tls::openssl::TlsIncoming::new(incoming, tls.server);
+            bridge_rpcs(incoming, linux_channel(Some(tls.client)), false).await
+        } else {
+            bridge_rpcs(incoming, linux_channel(None), true).await
+        }
+    })
+}
+
+async fn bridge_rpcs<IO, E>(
+    incoming: impl Stream<Item = Result<IO, E>>,
+    connect: impl Future<Output = Result<tonic::transport::Channel>>,
+    check_addresses: bool,
+) -> Result<()>
+where
+    IO: AsyncRead + AsyncWrite + tonic::transport::server::Connected + Unpin + Send + 'static,
+    E: Into<tonic::codegen::StdError>,
+{
+    let (started, mut observed) = watch::channel(0);
+    let (_release, gate) = watch::channel(false);
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let service = EchoService {
+        started,
+        release: gate,
+        dropped: dropped.clone(),
+    };
+    let service = EchoServer::with_interceptor(service, move |request: Request<()>| {
+        if check_addresses
+            && (request.local_addr() != Some((SERVER, 8000).into())
+                || !request
+                    .remote_addr()
+                    .is_some_and(|peer| peer.ip() == CLIENT && peer.port() != 0))
+        {
+            return Err(Status::internal("bridge lost TCP connection addresses"));
+        }
+        Ok(request)
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = async {
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(incoming, async {
+                stopped.await.expect("client dropped shutdown sender");
+            })
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let client = async {
+        let channel = connect.await?;
+        let mut client = EchoClient::new(channel);
+        exercise_rpcs(&mut client).await?;
+        cancel_stream(&mut client, &mut observed, &dropped).await?;
+        stop.send(())
+            .map_err(|_| anyhow::anyhow!("tonic server stopped early"))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(server, client)?;
+    Ok(())
 }
 
 #[test]

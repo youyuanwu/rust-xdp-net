@@ -3,15 +3,26 @@ name = "xdp-net-tonic"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Worker-local gRPC clients and servers for AF_XDP TCP sockets"
+description = "Worker-local gRPC and optional tonic transport adapters for AF_XDP TCP sockets"
 publish = false
+
+[features]
+bridge = ["tonic/transport", "dep:futures-util", "dep:hyper-util", "dep:tokio", "dep:tokio-util", "dep:tower", "dep:tracing"]
+bridge-tls = ["bridge", "dep:tonic-tls"]
 
 [dependencies]
 axum.workspace = true
 futures-core.workspace = true
+futures-util = { workspace = true, optional = true }
 http-local = { workspace = true, features = ["tonic"] }
 hyper.workspace = true
+hyper-util = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 tonic.workspace = true
+tonic-tls = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 xdp-net = { workspace = true, features = ["tokio"] }
 xdp-net-http = { workspace = true, features = ["http2"] }
 
@@ -23,7 +34,15 @@ futures-util.workspace = true
 prost.workspace = true
 signal-hook.workspace = true
 smoltcp.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 tokio-util.workspace = true
 tonic-prost.workspace = true
 tracing-subscriber.workspace = true
+
+[[example]]
+name = "grpc_bridge_server"
+required-features = ["bridge"]
+
+[[example]]
+name = "grpc_bridge_client"
+required-features = ["bridge"]

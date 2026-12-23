@@ -61,8 +61,11 @@ jobs:
       - name: Run unprivileged tests
         run: cargo test --workspace --locked
 
-      - name: Check worker-local gRPC adapter
-        run: cargo clippy -p xdp-net-tonic --all-targets --locked -- -D warnings
+      - name: Check gRPC feature boundaries
+        run: |
+          cargo clippy -p xdp-net-tonic --all-targets --locked -- -D warnings
+          cargo clippy -p xdp-net-tonic --all-targets --features bridge --locked -- -D warnings
+          cargo test -p xdp-net-tonic --lib --features bridge-tls --locked
 
       - name: Check API documentation
         env:

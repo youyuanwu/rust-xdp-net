@@ -1,4 +1,5 @@
-//! Worker-local gRPC over caller-supplied HTTP/2 transports.
+//! Worker-local gRPC over caller-supplied HTTP/2 transports. The optional
+//! `bridge` module instead supports standard tonic transport on external runtimes.
 //!
 //! Run on the TCP reactor's Tokio LocalSet. [`Channel`] implements tonic's
 //! `GrpcService`, so generated clients use `Client::new(channel)` instead of
@@ -10,7 +11,7 @@
 //! accepts the same local transport boundary as `xdp-net-http`; dialing, DNS,
 //! proxying, TLS verification/SNI and HTTP/2 ALPN belong to that transport.
 //! [`serve_incoming`] accepts connected I/O, including caller-provided TLS.
-//! This crate has no TLS provider or implicit transport fallback.
+//! The worker-local API has no TLS provider or implicit transport fallback.
 //!
 //! Stop servers with their separate graceful-shutdown signal, finish/drop RPC
 //! futures and streams, and await native socket cleanup before returning from
@@ -82,6 +83,9 @@
 //! }
 //! # fn main() {}
 //! ```
+
+#[cfg(feature = "bridge")]
+pub mod bridge;
 
 use std::{fmt, io};
 

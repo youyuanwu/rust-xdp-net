@@ -15,7 +15,7 @@ Each crate guide includes server and client examples:
 | --- | --- |
 | [xdp-net](crates/xdp-net/README.md) | Async TCP/UDP, packet I/O, optional Tokio runner, cross-thread bridges |
 | [xdp-net-http](crates/xdp-net-http/README.md) | HTTP clients/servers, connection pooling, axum, optional OpenSSL TLS |
-| [xdp-net-tonic](crates/xdp-net-tonic/README.md) | gRPC channels and tonic service hosting over HTTP/2 |
+| [xdp-net-tonic](crates/xdp-net-tonic/README.md) | Worker-local gRPC and optional standard tonic server/channel bridges with OpenSSL support |
 
 Use path dependencies from this checkout; the crates are not published.
 Native sockets stay on their owning worker's thread. The Tokio runner supplies

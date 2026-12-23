@@ -454,7 +454,9 @@ The separate `xdp-net-http` crate adapts native listeners and dialing to publish
 `http-local` for HTTP/1.1, HTTP/2 and optional axum on a LocalSet. Native TCP
 options and automatic RSS/port allocation are unchanged. The separate
 `xdp-net-tonic` crate reuses `http-local`'s Channel/routes and these HTTP/2
-transports. It neither adds native tonic transport threads nor embeds TLS policy.
+transports by default. Its optional `bridge` module adapts bounded TCP relays
+to standard tonic transport on an application-owned runtime. The separate
+`bridge-tls` feature implements `tonic-tls` traits for caller-configured TLS.
 
 The reactor caps the socket set at 128 entries, including listener backlog,
 active streams, and closing sockets. An accept reserves its replacement
@@ -639,7 +641,8 @@ Add gates in increasing dependency order:
    through `xdp-net-tonic`. Generated clients/services interoperate with Linux
    native tonic transports in both directions, including explicitly supplied
    OpenSSL transports and `h2` ALPN. Socket/frame cleanup remains required.
-   Multi-queue tonic and bridge-based native tonic transports remain separate.
+   Standard tonic bridges also interoperate with Linux peers on one queue,
+   with and without OpenSSL. Multi-queue gRPC remains a separate gate.
 
 Worker-local pooling now preserves HTTP/1 body exclusivity and HTTP/2 shared
 request/body ownership, including concurrent dial deduplication.

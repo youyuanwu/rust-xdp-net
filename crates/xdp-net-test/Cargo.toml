@@ -7,7 +7,7 @@ description = "Rust AF_XDP integration-test support"
 publish = false
 
 [features]
-integration = ["xdp-net/test-util"]
+integration = ["xdp-net/test-util", "xdp-net-tonic/bridge-tls", "dep:tonic-tls"]
 
 [dependencies]
 anyhow.workspace = true
@@ -21,6 +21,7 @@ serde_json.workspace = true
 smoltcp.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util.workspace = true
+tonic-tls = { workspace = true, optional = true }
 tower.workspace = true
 xdp-net = { workspace = true, features = ["tokio"] }
 xdp-net-http = { workspace = true, features = ["http2", "axum", "openssl"] }

@@ -460,6 +460,14 @@ pub struct BridgeTcpListener {
 }
 
 impl BridgeTcpListener {
+    /// Whether future accepts can no longer succeed. A failed handoff of one
+    /// connection does not by itself terminate the listener.
+    pub fn is_terminated(&self) -> bool {
+        self.state.borrow().failure.is_some()
+            || self.registry.borrow().failure.is_some()
+            || (self.incoming.is_closed() && self.incoming.is_empty())
+    }
+
     pub async fn accept(&mut self) -> io::Result<BridgeTcpStream> {
         let mut state = self.state.subscribe();
         tokio::select! {
@@ -530,7 +538,8 @@ impl BridgeTcpStream {
         self.queue
     }
 
-    fn check(&self) -> io::Result<()> {
+    /// Report a relay failure without waiting for a write acknowledgment.
+    pub fn check(&self) -> io::Result<()> {
         match &*self.failure.borrow() {
             Some(failure) => Err(failure.error()),
             None => Ok(()),
@@ -1180,6 +1189,7 @@ mod tests {
             assert!(workers[0].as_mut().poll(&mut cx).is_pending());
             tokio::task::yield_now().await;
             assert_eq!(listener.accept().await.err().unwrap().kind(), io::ErrorKind::NotConnected);
+            assert!(!listener.is_terminated());
             bridge.wait_ready().await.unwrap();
             drop(client);
             let (next, _) = network.connect(false).await;
@@ -1213,6 +1223,7 @@ mod tests {
                     listener.accept().await.err().unwrap().kind(),
                     io::ErrorKind::OutOfMemory
                 );
+                assert!(listener.is_terminated());
                 for _ in 0..8 {
                     tokio::task::yield_now().await;
                     first.tick();

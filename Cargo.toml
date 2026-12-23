@@ -33,6 +33,7 @@ tokio-util = { version = "0.7", default-features = false, features = ["compat"] 
 tokio-openssl = "0.6.5"
 tonic = { version = "0.14", default-features = false, features = ["codegen", "router"] }
 tonic-prost = "0.14"
+tonic-tls = { version = "0.7.1", default-features = false, features = ["openssl"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

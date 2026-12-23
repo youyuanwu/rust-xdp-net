@@ -47,6 +47,10 @@ pub(super) struct Contexts {
 }
 
 pub(super) fn contexts(alpn: bool) -> Result<Contexts> {
+    contexts_with_client_alpn(alpn, None)
+}
+
+pub(super) fn contexts_with_client_alpn(alpn: bool, protocols: Option<&[u8]>) -> Result<Contexts> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
     let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
     let mut name = X509NameBuilder::new()?;
@@ -78,6 +82,9 @@ pub(super) fn contexts(alpn: bool) -> Result<Contexts> {
         tls::configure_alpn(&mut server);
     }
     let mut client = SslConnector::builder(SslMethod::tls())?;
+    if let Some(protocols) = protocols {
+        client.set_alpn_protos(protocols)?;
+    }
     client.cert_store_mut().add_cert(certificate)?;
     Ok(Contexts {
         server: server.build(),

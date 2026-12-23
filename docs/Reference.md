@@ -29,7 +29,7 @@ current constructors and examples still require dedicated interfaces.
 | --- | --- |
 | `xdp-net` | Owned packet pools, smoltcp device, reactor, async TCP/UDP, optional Tokio application runner |
 | `xdp-net-http` | Worker-local HTTP/1.1 and HTTP/2 clients/servers, pooling, optional axum and OpenSSL TLS |
-| `xdp-net-tonic` | Worker-local gRPC channels and tonic route serving over caller-supplied HTTP/2 transports |
+| `xdp-net-tonic` | Worker-local gRPC over HTTP/2 and optional standard tonic transport bridges |
 | `xdp-net-test` | Test-support library plus raw, TCP, UDP, HTTP, axum, TLS, and gRPC integration tests |
 | `xtask` | Unprivileged archive building and supervised prebuilt nextest execution |
 
@@ -276,7 +276,8 @@ Setup cancellation rolls back sockets/listeners through normal native cleanup.
 
 This adds buffer copies, local relay tasks, and cross-thread synchronization.
 Prefer native sockets with `http-local` when applications can stay on workers.
-Quinn adapters and native tonic transport wrappers are not included.
+Standard tonic transport wrappers are available through the optional
+[tonic bridge](#standard-tonic-transport-bridge). Quinn adapters are not included.
 Worker-local HTTP pooling and OpenSSL TLS are available separately through `xdp-net-http`.
 
 ### UDP bridge for external runtimes
@@ -671,7 +672,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 83 cases are defined in
+All 88 cases are defined in
 [the Rust integration target](../crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](../crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -999,6 +1000,16 @@ supplied OpenSSL transports/incoming streams:
 These are single-queue functional proofs, not multi-queue gRPC, physical RSS,
 or performance evidence.
 
+### Standard tonic bridge: 5 cases
+
+The [bridge cases](../crates/xdp-net-test/tests/networking/tonic.rs) run
+standard tonic on a multithreaded application runtime, with a separate
+interrupt-mode XDP worker. Clients and servers exchange unary and streaming
+RPCs with Linux peers over cleartext and OpenSSL, including cancellation,
+metadata, and status. The cleartext server checks both TCP addresses. A
+separate shutdown case checks that a terminal accept failure is returned
+once rather than repeatedly waking tonic.
+
 The [Rust capture helper](../crates/xdp-net-test/src/capture.rs) checks
 Ethernet size limits and IPv4/TCP checksums, and supplies ARP, flow-control,
 and retransmission evidence. Capture errors or dropped capture packets fail
@@ -1321,8 +1332,9 @@ retention; this remains a prototype limitation.
 
 The separate [`xdp-net-tonic`](../crates/xdp-net-tonic) crate reuses published
 `http-local`'s local tonic adapters and `xdp-net-http`'s HTTP/2 transport boundary.
-It does not enable tonic's native `transport` feature or choose a TLS provider.
-Linux native tonic transports are enabled only by the interoperability tests.
+By default it does not enable tonic's native `transport` feature or choose a
+TLS provider. The [standard tonic bridge](#standard-tonic-transport-bridge)
+is optional and does not change the worker-local APIs below.
 
 ```toml
 xdp-net-tonic = { path = "crates/xdp-net-tonic" }
@@ -1422,6 +1434,24 @@ client/service code are example/test fixtures, not a public library protocol.
 The checked-in code was generated with tonic-prost-build 0.14 using
 `build_transport(false)` and `bytes(".")`; normal builds and CI need no `protoc`
 or protobuf build script. Applications generate their own service schemas.
+
+### Standard tonic transport bridge
+
+See the [bridge guide and runnable examples](../crates/xdp-net-tonic/README.md#standard-tonic-transport)
+for standard `Server::serve_with_incoming_shutdown` and
+`Endpoint::connect_with_connector` on an external runtime. `bridge` uses
+`BridgeIncoming`, `BridgeIo` and `BridgeConnector`; `bridge-tls` also
+supplies `BridgeTransport` and implements `tonic_tls::Incoming`.
+Endpoints require `http://IPv4:port` for cleartext or `https://IPv4:port`
+for the TLS transport. Neither connector falls back to the kernel stack.
+
+`BridgeIncoming` reports a failed connection handoff as `ConnectionAborted`
+and continues. It logs a terminal listener failure, yields the error once,
+then ends. Tonic may return success on end of stream, so distinguish an
+unexpected stop from your own graceful shutdown signal. Keep XDP running
+through the gRPC drain. The tonic adapter forwards writes eagerly: its
+flush checks relay health, not TCP acknowledgment, so OpenSSL BIO flushes
+do not block. Raw `BridgeTcpStream` flush semantics are unchanged.
 
 ## Development checks
 
