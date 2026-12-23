@@ -1,7 +1,11 @@
 //! Queue-zero ARP-reply distribution over bounded lock-free SPSC rings.
 
-use std::sync::atomic::{Ordering, fence};
+use std::sync::{
+    Arc,
+    atomic::{Ordering, fence},
+};
 
+use crate::runtime::Signal;
 use anyhow::{Result, bail, ensure};
 use rtrb::{Consumer, Producer, RingBuffer};
 use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetFrame, EthernetProtocol};
@@ -23,13 +27,12 @@ pub struct ArpStats {
 struct Destination {
     queue: u32,
     ring: Producer<[u8; ARP_FRAME_SIZE]>,
-    #[cfg(feature = "tokio")]
-    wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    wake: Arc<Signal>,
 }
 
 enum Endpoint {
     Producer(Vec<Destination>),
-    Consumer(Consumer<[u8; ARP_FRAME_SIZE]>),
+    Consumer(Consumer<[u8; ARP_FRAME_SIZE]>, Arc<Signal>),
 }
 
 /// Queue zero's reply producers or one other queue's bounded reply consumer.
@@ -63,13 +66,13 @@ impl ArpFanout {
                 Endpoint::Producer(Vec::new())
             } else {
                 let (producer, consumer) = RingBuffer::new(ARP_INBOX_CAPACITY);
+                let wake = Arc::new(Signal::default());
                 producers.push(Destination {
                     queue,
                     ring: producer,
-                    #[cfg(feature = "tokio")]
-                    wake: None,
+                    wake: wake.clone(),
                 });
-                Endpoint::Consumer(consumer)
+                Endpoint::Consumer(consumer, wake)
             };
             endpoints.push(Self {
                 queue,
@@ -93,15 +96,10 @@ impl ArpFanout {
         self.stats
     }
 
-    #[cfg(feature = "tokio")]
-    pub(crate) fn set_wakeups(
-        &mut self,
-        wakeups: &std::collections::HashMap<u32, std::sync::Arc<tokio::sync::Notify>>,
-    ) {
-        if let Endpoint::Producer(peers) = &mut self.endpoint {
-            for peer in peers {
-                peer.wake = Some(wakeups[&peer.queue].clone());
-            }
+    pub(crate) fn receiver_wake(&self) -> Option<Arc<Signal>> {
+        match &self.endpoint {
+            Endpoint::Producer(_) => None,
+            Endpoint::Consumer(_, wake) => Some(wake.clone()),
         }
     }
 
@@ -139,10 +137,7 @@ impl ArpFanout {
             match peer.ring.push(copy) {
                 Ok(()) => {
                     self.stats.forwarded += 1;
-                    #[cfg(feature = "tokio")]
-                    if let Some(wake) = &peer.wake {
-                        wake.notify_one();
-                    }
+                    peer.wake.notify();
                 }
                 Err(rtrb::PushError::Full(_)) => {
                     self.stats.overflow += 1;
@@ -153,7 +148,7 @@ impl ArpFanout {
     }
 
     pub(crate) fn receive(&mut self) -> Result<Option<[u8; ARP_FRAME_SIZE]>> {
-        let Endpoint::Consumer(inbox) = &mut self.endpoint else {
+        let Endpoint::Consumer(inbox, _) = &mut self.endpoint else {
             return Ok(None);
         };
         // Check before popping so a final queued reply is drained before disconnect.
@@ -235,21 +230,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "tokio")]
-    #[tokio::test]
-    async fn forwarded_reply_wakes_a_late_waiter_on_each_queue() -> Result<()> {
+    #[test]
+    fn forwarded_reply_wakes_a_late_waiter_on_each_queue() -> Result<()> {
         let mut endpoints = ArpFanout::new(&[7, 0, 2])?;
-        let wakeups = [2, 7]
-            .map(|queue| (queue, std::sync::Arc::new(tokio::sync::Notify::new())))
-            .into();
-        endpoints[1].set_wakeups(&wakeups);
         endpoints[1].forward(&reply())?;
-        for queue in [7, 2] {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                wakeups[&queue].notified(),
-            )
-            .await?;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for index in [0, 2] {
+            let wake = endpoints[index].receiver_wake().unwrap();
+            assert!(wake.poll(&mut cx).is_ready());
+            assert!(wake.poll(&mut cx).is_pending());
         }
         Ok(())
     }

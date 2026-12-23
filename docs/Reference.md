@@ -155,7 +155,7 @@ let app = XdpApp::new("server0", "192.0.2.2/24".parse().unwrap())
     });
 ```
 
-Waiting modes use Tokio and Linux AF_XDP read readiness, not direct control
+The runner uses Tokio and Linux AF_XDP read readiness, not direct control
 of NIC interrupts. Registration failure stops startup. An idle worker wakes
 for RX, application work, forwarded ARP, shutdown, or the earliest smoltcp
 or closing-socket deadline. A 10 ms safety timer also rechecks progress;
@@ -164,6 +164,38 @@ Pending TX, buffered RX and runnable application tasks can still keep a
 worker busy. `worker.reactor.statistics()` reports `rounds`, `rx_wakes`
 (readiness wakes with new packets), `software_wakes` (coalesced notifications)
 and `timer_wakes` (including safety rechecks).
+
+### Custom executors
+
+`NetworkPoller<R>` supports all three policies without the `tokio` feature.
+Construct it on the owning thread and drive it alongside the local socket
+tasks. `Reactor::run()` remains the simpler continuous polling option.
+
+```rust
+use xdp_net::{PollMode, runtime::{NetworkPoller, Reactor, Runtime}};
+
+fn start<R: Runtime>(runtime: R, reactor: Reactor) -> anyhow::Result<NetworkPoller<R>> {
+    NetworkPoller::new(runtime, reactor, PollMode::Interrupt)
+}
+```
+
+Use `network.handle()` before moving `network.run()` to a local executor.
+Request shutdown through the handle; the future drains TX and returns the
+device. Alternatively, call `network.poll_network(cx)` from a custom scheduling
+loop. `Ready(())` means check `is_finished()` or schedule another turn after
+yielding. `Pending` means all network wakeups are registered. Propagate errors
+and drop the poller on failure. Do not block the worker or move the poller
+between threads.
+
+Implement [Runtime and FdNotifier](../crates/xdp-net/src/runtime/notifier.rs)
+with the executor's monotonic clock, cancellable absolute timers and readable
+FD registration. No `Send` or `Sync` bounds are required. The descriptor is
+borrowed; own any duplicate needed, and do not read packets through the FD.
+On readiness, invoke the supplied ring check once. Only acknowledge the
+observed edge if the check succeeds and finds no packets. Stack timers use
+the runtime clock; orphan cleanup and shared port holds use real elapsed time.
+With the `tokio` feature, `xdp_net::TokioRuntime` supplies this adapter inside
+a Tokio runtime with I/O and time enabled. `XdpApp` handles this automatically.
 
 ### TCP bridge for external runtimes
 
@@ -1019,9 +1051,9 @@ Paired RX remains queued when no reply buffer is available.
 
 `runtime::Reactor` owns the device/interface and drives completions, refills,
 bounded ingress, egress, and timers with cooperative yields. The core library
-has no mandatory Tokio dependency; only the optional `XdpApp` runner uses Tokio.
+has no mandatory Tokio dependency; the runner, bridges and Tokio adapter are optional.
 Standalone `Reactor::run()` polls continuously even while idle. See
-[worker polling](#worker-polling) for the runner's optional waiting modes.
+[worker polling](#worker-polling) and [custom executors](#custom-executors) for waiting modes.
 
 Use `TcpListener`/`TcpStream` on one thread. In Tokio, use a current-thread
 runtime. If spawning reactor/connection tasks, use `LocalSet` and

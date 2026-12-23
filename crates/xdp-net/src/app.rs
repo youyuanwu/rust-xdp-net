@@ -2,15 +2,11 @@
 
 use std::{
     any::Any,
-    collections::HashMap,
     ffi::CString,
     future::Future,
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    sync::{
-        Arc,
-        mpsc::{self, SyncSender},
-    },
+    sync::mpsc::{self, SyncSender},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -21,15 +17,12 @@ use smoltcp::{
     time::Instant as StackInstant,
     wire::{EthernetAddress, Ipv4Address, Ipv4Cidr},
 };
-use tokio::{
-    sync::{Notify, watch},
-    task::LocalSet,
-};
+use tokio::{sync::watch, task::LocalSet};
 
 use crate::{
-    POOL_SIZE, PollMode, XdpDevice, XdpMode,
+    POOL_SIZE, PollMode, TokioRuntime, XdpDevice, XdpMode,
     arp::ArpFanout,
-    runtime::{Reactor, ReactorHandle},
+    runtime::{NetworkPoller, Reactor, ReactorHandle},
     tcp::{PortRegistry, RssConfig},
     udp::{PortRegistry as UdpPortRegistry, RssConfig as UdpRssConfig},
 };
@@ -293,12 +286,7 @@ impl XdpApp {
         self.shutdown
             .state
             .send_modify(|state| state.worker_count = self.queues.len());
-        let mut resources = WorkerResources::default();
-        if self.poll_mode != PollMode::Busy {
-            for &queue in &self.queues {
-                resources.wakeups.insert(queue, Arc::new(Notify::new()));
-            }
-        }
+        let resources = WorkerResources::default();
         thread::scope(|scope| {
             let mut workers = Vec::new();
             let startup = (|| -> Result<()> {
@@ -353,7 +341,6 @@ impl XdpApp {
 struct WorkerResources {
     tcp: PortRegistry,
     udp: UdpPortRegistry,
-    wakeups: HashMap<u32, Arc<Notify>>,
 }
 
 fn interface_mac(interface: &str) -> Result<EthernetAddress> {
@@ -426,7 +413,8 @@ where
         let local = LocalSet::new();
         runtime.block_on(local.run_until(async {
             let reactor = prepare_reactor(app, queue, mac, fanout, resources)?;
-            let handle = reactor.handle();
+            let network = NetworkPoller::new(TokioRuntime, reactor, app.poll_mode)?;
+            let handle = network.handle();
             let context = WorkerContext {
                 queue_id: queue,
                 reactor: handle.clone(),
@@ -435,7 +423,7 @@ where
             ready.try_send(())?;
             let application = run_application(context, factory);
             let driving = async {
-                let (device, result) = reactor.run_retaining_device().await;
+                let (device, result) = network.run_retaining_device().await;
                 let result = result.and_then(|()| {
                     ensure!(
                         app.shutdown.is_requested(),
@@ -482,10 +470,7 @@ fn prepare_reactor(
     resources: &WorkerResources,
 ) -> Result<Reactor> {
     let mut device = XdpDevice::open_on_queue(&app.interface, queue, app.mode)?;
-    if let Some(mut fanout) = fanout {
-        if app.poll_mode != PollMode::Busy {
-            fanout.set_wakeups(&resources.wakeups);
-        }
+    if let Some(fanout) = fanout {
         device = device.with_arp_fanout(fanout)?;
     }
     let mut config = Config::new(mac.into());
@@ -509,9 +494,6 @@ fn prepare_reactor(
         resources.tcp.clone(),
         resources.udp.clone(),
     );
-    if let Some(threshold) = app.poll_mode.idle_threshold() {
-        reactor.enable_wait(threshold, resources.wakeups[&queue].clone())?;
-    }
     if let Some(rss) = &app.rss {
         reactor = reactor.with_rss(rss.clone())?;
     }

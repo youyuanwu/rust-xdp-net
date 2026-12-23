@@ -12,6 +12,7 @@ test-util = []
 
 [dependencies]
 anyhow.workspace = true
+atomic-waker.workspace = true
 futures-io.workspace = true
 futures-util = { workspace = true, optional = true }
 libc.workspace = true

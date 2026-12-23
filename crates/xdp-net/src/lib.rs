@@ -88,8 +88,9 @@ pub mod udp;
 #[cfg(feature = "tokio")]
 pub use app::{ShutdownHandle, WorkerContext, XdpApp};
 pub use device::XdpDevice;
-#[cfg(feature = "tokio")]
 pub use runtime::PollMode;
+#[cfg(feature = "tokio")]
+pub use runtime::TokioRuntime;
 
 use std::{collections::VecDeque, io};
 
@@ -426,21 +427,18 @@ impl PacketSocket {
         self.identity
     }
 
-    #[cfg(feature = "tokio")]
-    fn readiness_fd(&self) -> Result<std::os::fd::OwnedFd> {
+    fn readiness_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>> {
         use std::os::fd::{AsRawFd, BorrowedFd};
 
-        // SAFETY: xsk-rs owns the socket throughout this borrow. Only the
-        // duplicate is transferred to Tokio, never the queue's original fd.
+        // SAFETY: xsk-rs owns the socket throughout this borrow.
         let fd = unsafe { BorrowedFd::borrow_raw(self.rx.fd().as_raw_fd()) };
-        let owned = fd.try_clone_to_owned().context("duplicate AF_XDP fd")?;
         let nonblocking: libc::c_int = 1;
-        // SAFETY: FIONBIO reads one int and the fd is live. Both handles
-        // share the flag; the queue only uses nonblocking kicks and ring I/O.
-        if unsafe { libc::ioctl(owned.as_raw_fd(), libc::FIONBIO, &nonblocking) } < 0 {
+        // SAFETY: FIONBIO reads one int and the fd is live. The queue
+        // only uses nonblocking kicks and ring I/O.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONBIO, &nonblocking) } < 0 {
             return Err(io::Error::last_os_error()).context("set AF_XDP nonblocking");
         }
-        Ok(owned)
+        Ok(fd)
     }
 
     /// Copy a packet into a free TX frame and queue it for submission.

@@ -427,15 +427,21 @@ Advance timers and egress even when ingress is empty. Limit ingress work so a
 packet flood cannot indefinitely delay ACKs, retransmissions, shutdown, or
 application tasks.
 
-The standalone reactor and default runner poll continuously. The Tokio runner's
-optional [waiting modes](Reference.md#worker-polling) register a duplicate
-AF_XDP descriptor for read readiness before worker startup completes. A wake
+The standalone reactor and default runner poll continuously. The
+[generic poller](../crates/xdp-net/src/runtime/polling.rs) owns the reactor
+and uses [worker-local traits](../crates/xdp-net/src/runtime/notifier.rs)
+for the clock, cancellable timers, and read readiness. Only waiting modes
+register a descriptor. The [Tokio adapter](../crates/xdp-net/src/runtime/tokio.rs)
+registers a duplicate AF_XDP descriptor before worker startup completes. A wake
 checks the RX ring and clears cached readiness only after observing it empty;
 the next round checks again before any further wait. Kernel kicks via
 `XDP_USE_NEED_WAKEUP` are independent of this registration. TX writability
 does not guarantee completion, so workers keep polling with outstanding TX
-or buffered RX. A per-worker `Notify` retains a permit across races with
-application I/O, shutdown, and queue-zero ARP forwarding.
+or buffered RX. A per-worker atomic flag and `AtomicWaker` retain a pending
+notification across races with application I/O, shutdown, and queue-zero ARP
+forwarding. ARP endpoints share this signal directly, including when no
+application runner is used. Bridge failure notification remains a separate
+Tokio broadcast because several relays may be waiting at once.
 
 Async sockets use smoltcp's send/receive wakers and expose
 `futures_io::AsyncRead`/`AsyncWrite`. `flush()` waits for acknowledgment and

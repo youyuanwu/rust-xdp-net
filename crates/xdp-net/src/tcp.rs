@@ -6,7 +6,7 @@ use std::{
     net::SocketAddrV4,
     pin::Pin,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_io::{AsyncRead, AsyncWrite};
@@ -190,7 +190,7 @@ impl TcpStream {
         remote: SocketAddrV4,
         options: TcpOptions,
     ) -> io::Result<Self> {
-        let handle = {
+        let (handle, started) = {
             let mut shared = reactor.shared.borrow_mut();
             shared.check()?;
             if !shared.active_open_supported && shared.rss.is_none() {
@@ -227,14 +227,13 @@ impl TcpStream {
                 )
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             shared.notify();
-            shared.add_socket(socket, lease)
+            (shared.add_socket(socket, lease), shared.stack_time)
         };
         let stream = Self {
             reactor: reactor.clone(),
             handle,
             write_closed: false,
         };
-        let started = Instant::now();
         poll_fn(|cx| {
             let mut shared = stream.reactor.shared.borrow_mut();
             shared.check()?;
@@ -242,10 +241,10 @@ impl TcpStream {
             match socket.state() {
                 State::Established | State::CloseWait => Poll::Ready(Ok(())),
                 State::Closed => {
-                    let kind = if options
-                        .timeout
-                        .is_some_and(|timeout| started.elapsed() >= timeout)
-                    {
+                    let kind = if options.timeout.is_some_and(|timeout| {
+                        Duration::from_micros((shared.stack_time - started).total_micros())
+                            >= timeout
+                    }) {
                         io::ErrorKind::TimedOut
                     } else {
                         io::ErrorKind::ConnectionRefused
@@ -423,6 +422,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
         task::{Wake, Waker},
+        time::Instant,
     };
 
     struct TestNetwork {
