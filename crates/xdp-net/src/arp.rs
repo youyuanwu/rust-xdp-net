@@ -20,8 +20,15 @@ pub struct ArpStats {
     pub unexpected_queue: u64,
 }
 
+struct Destination {
+    queue: u32,
+    ring: Producer<[u8; ARP_FRAME_SIZE]>,
+    #[cfg(feature = "tokio")]
+    wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+
 enum Endpoint {
-    Producer(Vec<(u32, Producer<[u8; ARP_FRAME_SIZE]>)>),
+    Producer(Vec<Destination>),
     Consumer(Consumer<[u8; ARP_FRAME_SIZE]>),
 }
 
@@ -56,7 +63,12 @@ impl ArpFanout {
                 Endpoint::Producer(Vec::new())
             } else {
                 let (producer, consumer) = RingBuffer::new(ARP_INBOX_CAPACITY);
-                producers.push((queue, producer));
+                producers.push(Destination {
+                    queue,
+                    ring: producer,
+                    #[cfg(feature = "tokio")]
+                    wake: None,
+                });
                 Endpoint::Consumer(consumer)
             };
             endpoints.push(Self {
@@ -79,6 +91,18 @@ impl ArpFanout {
 
     pub fn stats(&self) -> ArpStats {
         self.stats
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn set_wakeups(
+        &mut self,
+        wakeups: &std::collections::HashMap<u32, std::sync::Arc<tokio::sync::Notify>>,
+    ) {
+        if let Endpoint::Producer(peers) = &mut self.endpoint {
+            for peer in peers {
+                peer.wake = Some(wakeups[&peer.queue].clone());
+            }
+        }
     }
 
     pub(crate) fn forward(&mut self, bytes: &[u8]) -> Result<()> {
@@ -107,13 +131,19 @@ impl ArpFanout {
         // Strip Ethernet padding; never copy UMEM ownership or unchecked lengths.
         let mut copy = [0; ARP_FRAME_SIZE];
         copy.copy_from_slice(&bytes[..ARP_FRAME_SIZE]);
-        for (queue, peer) in peers {
-            if peer.is_abandoned() {
+        for peer in peers {
+            if peer.ring.is_abandoned() {
                 self.stats.disconnected += 1;
-                bail!("ARP queue 0 -> queue {queue}: disconnected");
+                bail!("ARP queue 0 -> queue {}: disconnected", peer.queue);
             }
-            match peer.push(copy) {
-                Ok(()) => self.stats.forwarded += 1,
+            match peer.ring.push(copy) {
+                Ok(()) => {
+                    self.stats.forwarded += 1;
+                    #[cfg(feature = "tokio")]
+                    if let Some(wake) = &peer.wake {
+                        wake.notify_one();
+                    }
+                }
                 Err(rtrb::PushError::Full(_)) => {
                     self.stats.overflow += 1;
                 }
@@ -202,6 +232,25 @@ mod tests {
         assert_eq!(first.stats().forwarded, (ARP_INBOX_CAPACITY * 2) as u64);
         assert_eq!(other.stats().forwarded, 0);
         assert_eq!(second.stats().forwarded, 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn forwarded_reply_wakes_a_late_waiter_on_each_queue() -> Result<()> {
+        let mut endpoints = ArpFanout::new(&[7, 0, 2])?;
+        let wakeups = [2, 7]
+            .map(|queue| (queue, std::sync::Arc::new(tokio::sync::Notify::new())))
+            .into();
+        endpoints[1].set_wakeups(&wakeups);
+        endpoints[1].forward(&reply())?;
+        for queue in [7, 2] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                wakeups[&queue].notified(),
+            )
+            .await?;
+        }
         Ok(())
     }
 

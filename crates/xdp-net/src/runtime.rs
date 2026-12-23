@@ -1,4 +1,9 @@
-//! Cooperative, thread-local networking. No executor or blocking polling is used.
+//! Cooperative, thread-local networking with optional Tokio readiness waits.
+
+#[cfg(feature = "tokio")]
+mod polling;
+#[cfg(feature = "tokio")]
+pub use polling::PollMode;
 
 use std::{
     cell::RefCell,
@@ -56,6 +61,8 @@ pub(crate) struct Shared {
     failure: Option<String>,
     #[cfg(feature = "tokio")]
     failure_signal: tokio::sync::watch::Sender<Option<String>>,
+    #[cfg(feature = "tokio")]
+    wake: Option<std::sync::Arc<tokio::sync::Notify>>,
     shutdown: bool,
     stopped: bool,
     statistics: ReactorStats,
@@ -105,9 +112,18 @@ impl Shared {
             failure: None,
             #[cfg(feature = "tokio")]
             failure_signal: tokio::sync::watch::channel(None).0,
+            #[cfg(feature = "tokio")]
+            wake: None,
             shutdown: false,
             stopped: false,
             statistics: ReactorStats::default(),
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        #[cfg(feature = "tokio")]
+        if let Some(wake) = &self.wake {
+            wake.notify_one();
         }
     }
 
@@ -160,6 +176,7 @@ impl Shared {
             deadline: Instant::now() + timeout,
             resetting,
         });
+        self.notify();
     }
 
     pub(crate) fn fail(&mut self, message: String) {
@@ -301,6 +318,12 @@ impl Shared {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReactorStats {
     pub rounds: u64,
+    /// AF_XDP readiness wakes that brought packets into the local RX queue.
+    pub rx_wakes: u64,
+    /// Coalesced notifications from application operations or ARP sharing.
+    pub software_wakes: u64,
+    /// Stack, cleanup, or safety timer expirations while waiting.
+    pub timer_wakes: u64,
     pub frames: FrameCounts,
     pub counters: Counters,
     pub arp: ArpStats,
@@ -337,10 +360,10 @@ impl ReactorHandle {
     pub(crate) fn record_device_statistics(&self, device: &XdpDevice) {
         let mut shared = self.shared.borrow_mut();
         shared.statistics = ReactorStats {
-            rounds: shared.statistics.rounds,
             frames: device.packet_socket().frame_counts(),
             counters: device.packet_socket().counters(),
             arp: device.arp_stats(),
+            ..shared.statistics
         };
     }
 
@@ -365,6 +388,7 @@ impl ReactorHandle {
             io::Error::new(io::ErrorKind::InvalidInput, "stack clock advance overflow")
         })?;
         shared.started = started;
+        shared.notify();
         Ok(())
     }
 
@@ -383,6 +407,7 @@ impl ReactorHandle {
             )
         })?;
         *control = paused;
+        shared.notify();
         Ok(())
     }
 
@@ -407,6 +432,7 @@ impl ReactorHandle {
             ));
         }
         *requested = true;
+        shared.notify();
         Ok(())
     }
 
@@ -419,11 +445,14 @@ impl ReactorHandle {
         let mut shared = self.shared.borrow_mut();
         shared.shutdown = true;
         shared.fail("reactor shutdown requested".into());
+        shared.notify();
     }
 }
 
 /// Drives one AF_XDP queue and its smoltcp interface in bounded cooperative rounds.
 pub struct Reactor {
+    #[cfg(feature = "tokio")]
+    wait: Option<polling::IdleWait>,
     device: Option<XdpDevice>,
     handle: ReactorHandle,
 }
@@ -474,6 +503,8 @@ impl Reactor {
         }
         shared.statistics.frames = device.packet_socket().frame_counts();
         Self {
+            #[cfg(feature = "tokio")]
+            wait: None,
             device: Some(device),
             handle: ReactorHandle {
                 shared: Rc::new(RefCell::new(shared)),
@@ -528,7 +559,7 @@ impl Reactor {
         Ok(self)
     }
 
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self) -> Result<bool> {
         let device = self
             .device
             .as_mut()
@@ -550,24 +581,36 @@ impl Reactor {
             interface, sockets, ..
         } = &mut *shared;
         interface.poll_maintenance(timestamp);
+        let mut ingress = false;
         for _ in 0..RING_SIZE {
             if interface.poll_ingress_single(timestamp, device, sockets)
                 == PollIngressSingleResult::None
             {
                 break;
             }
+            ingress = true;
         }
         interface.poll_egress(timestamp, device, sockets);
         shared.wake_udp_send_waiters();
         device.progress()?;
         shared.reap()?;
+        let counters = device.packet_socket().counters();
+        let frames = device.packet_socket().frame_counts();
+        // EPOLLOUT indicates space, not completion. Keep reclaiming TX,
+        // including when RX is blocked on a paired TX token.
+        let active = ingress
+            || frames.rx_ready != 0
+            || frames.tx_free != POOL_SIZE
+            || counters.tx_queued != shared.statistics.counters.tx_queued
+            || counters.tx_completed != shared.statistics.counters.tx_completed;
         shared.statistics = ReactorStats {
             rounds: shared.statistics.rounds + 1,
-            frames: device.packet_socket().frame_counts(),
-            counters: device.packet_socket().counters(),
+            frames,
+            counters,
             arp: device.arp_stats(),
+            ..shared.statistics
         };
-        Ok(())
+        Ok(active)
     }
 
     /// Run until shutdown, returning the device for final ownership/statistics checks.
@@ -592,14 +635,19 @@ impl Reactor {
     }
 
     async fn drive(&mut self, drain_tx: bool) -> Result<()> {
+        let result = self.drive_inner(drain_tx).await;
+        if let Err(error) = &result {
+            self.handle
+                .shared
+                .borrow_mut()
+                .fail(format!("reactor failed: {error:#}"));
+        }
+        result
+    }
+
+    async fn drive_inner(&mut self, drain_tx: bool) -> Result<()> {
         loop {
-            if let Err(error) = self.tick() {
-                self.handle
-                    .shared
-                    .borrow_mut()
-                    .fail(format!("reactor failed: {error:#}"));
-                return Err(error);
-            }
+            let _active = self.tick()?;
             if self.handle.shared.borrow().shutdown {
                 let counts = self
                     .device
@@ -610,6 +658,15 @@ impl Reactor {
                 if !drain_tx || counts.tx_free == POOL_SIZE {
                     return Ok(());
                 }
+            }
+            #[cfg(feature = "tokio")]
+            if let Some(wait) = &mut self.wait {
+                wait.after_tick(
+                    _active,
+                    &self.handle.shared,
+                    self.device.as_mut().expect("device is present"),
+                )
+                .await?;
             }
             yield_now().await;
         }

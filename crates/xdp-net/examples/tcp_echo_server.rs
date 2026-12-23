@@ -1,6 +1,6 @@
 //! Queue-local echo servers on a dedicated interface, never the host's uplink.
 
-use std::{io, net::Ipv4Addr, thread};
+use std::{io, net::Ipv4Addr, num::NonZeroU32, thread};
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -12,7 +12,7 @@ use signal_hook::{
 use smoltcp::wire::Ipv4Cidr;
 use tokio::task::JoinSet;
 use xdp_net::{
-    WorkerContext, XdpApp, XdpMode,
+    PollMode, WorkerContext, XdpApp, XdpMode,
     tcp::{TcpListener, TcpOptions, TcpStream},
 };
 
@@ -20,6 +20,13 @@ use xdp_net::{
 enum Mode {
     Generic,
     Native,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Polling {
+    Busy,
+    Interrupt,
+    Adaptive,
 }
 
 #[derive(Parser)]
@@ -33,6 +40,16 @@ struct Args {
     /// XDP attachment mode; no automatic fallback (both use AF_XDP copy mode)
     #[arg(long, value_enum, default_value = "generic")]
     mode: Mode,
+    /// Worker scheduling (independent of XDP attachment mode)
+    #[arg(long, value_enum, default_value = "busy")]
+    poll_mode: Polling,
+    /// Consecutive idle rounds before waiting in adaptive mode
+    #[arg(
+        long,
+        requires = "poll_mode",
+        default_value_if("poll_mode", "adaptive", "64")
+    )]
+    idle_poll_threshold: Option<NonZeroU32>,
     /// Userspace IPv4 address and prefix
     #[arg(long, default_value = "192.0.2.2/24", value_parser = parse_address)]
     address: Ipv4Cidr,
@@ -65,8 +82,17 @@ fn main() -> Result<()> {
         Mode::Generic => XdpMode::Generic,
         Mode::Native => XdpMode::Native,
     };
+    let polling = match (args.poll_mode, args.idle_poll_threshold) {
+        (Polling::Busy, None) => PollMode::Busy,
+        (Polling::Interrupt, None) => PollMode::Interrupt,
+        (Polling::Adaptive, Some(idle_poll_threshold)) => PollMode::Adaptive {
+            idle_poll_threshold,
+        },
+        _ => anyhow::bail!("--idle-poll-threshold requires --poll-mode adaptive"),
+    };
     let mut app = XdpApp::new(args.interface, args.address)
         .queues(args.queues)
+        .poll_mode(polling)
         .mode(mode);
     if let Some(gateway) = args.gateway {
         app = app.gateway(gateway);
@@ -140,6 +166,7 @@ mod tests {
             ("--address", "0.0.0.0/24"),
             ("--port", "0"),
             ("--mode", "fallback"),
+            ("--poll-mode", "fallback"),
             ("--queues", "bad"),
         ] {
             assert!(

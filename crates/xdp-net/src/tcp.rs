@@ -226,6 +226,7 @@ impl TcpStream {
                     (local, lease.port()),
                 )
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+            shared.notify();
             shared.add_socket(socket, lease)
         };
         let stream = Self {
@@ -310,7 +311,10 @@ impl AsyncRead for TcpStream {
                 socket.register_recv_waker(cx.waker());
                 Poll::Pending
             }
-            Ok(length) => Poll::Ready(Ok(length)),
+            Ok(length) => {
+                shared.notify();
+                Poll::Ready(Ok(length))
+            }
             Err(RecvError::Finished) => Poll::Ready(Ok(0)),
             Err(RecvError::InvalidState) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
@@ -343,7 +347,10 @@ impl AsyncWrite for TcpStream {
                 socket.register_send_waker(cx.waker());
                 Poll::Pending
             }
-            Ok(length) => Poll::Ready(Ok(length)),
+            Ok(length) => {
+                shared.notify();
+                Poll::Ready(Ok(length))
+            }
             Err(error) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error))),
         }
     }
@@ -373,12 +380,10 @@ impl AsyncWrite for TcpStream {
         }
         match self.as_mut().poll_flush(cx) {
             Poll::Ready(Ok(())) => {
-                self.reactor
-                    .shared
-                    .borrow_mut()
-                    .sockets
-                    .get_mut::<tcp::Socket>(self.handle)
-                    .close();
+                let mut shared = self.reactor.shared.borrow_mut();
+                shared.sockets.get_mut::<tcp::Socket>(self.handle).close();
+                shared.notify();
+                drop(shared);
                 self.write_closed = true;
                 Poll::Ready(Ok(()))
             }

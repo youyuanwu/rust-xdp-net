@@ -2,6 +2,9 @@
 
 Queue-local AF_XDP copy-mode networking with bounded frame ownership.
 Enable `tokio` for `XdpApp`, which runs a reactor and Tokio LocalSet per queue.
+Workers busy-poll by default. Use `.poll_mode(xdp_net::PollMode::Interrupt)`
+to sleep when idle, or [adaptive polling](../../docs/Reference.md#worker-polling)
+to spin briefly before waiting.
 TCP streams use the `futures-io` traits and stay on their owning worker.
 
 Use a **dedicated interface**, never the host's uplink. The userspace IPv4 address

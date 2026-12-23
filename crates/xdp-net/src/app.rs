@@ -2,11 +2,15 @@
 
 use std::{
     any::Any,
+    collections::HashMap,
     ffi::CString,
     future::Future,
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,10 +21,13 @@ use smoltcp::{
     time::Instant as StackInstant,
     wire::{EthernetAddress, Ipv4Address, Ipv4Cidr},
 };
-use tokio::{sync::watch, task::LocalSet};
+use tokio::{
+    sync::{Notify, watch},
+    task::LocalSet,
+};
 
 use crate::{
-    POOL_SIZE, XdpDevice, XdpMode,
+    POOL_SIZE, PollMode, XdpDevice, XdpMode,
     arp::ArpFanout,
     runtime::{Reactor, ReactorHandle},
     tcp::{PortRegistry, RssConfig},
@@ -110,6 +117,7 @@ pub struct XdpApp {
     gateway: Option<Ipv4Address>,
     queues: Vec<u32>,
     mode: XdpMode,
+    poll_mode: PollMode,
     shutdown: ShutdownHandle,
     rss: Option<RssConfig>,
     udp_rss: Option<UdpRssConfig>,
@@ -123,6 +131,7 @@ impl XdpApp {
             gateway: None,
             queues: vec![0],
             mode: XdpMode::Generic,
+            poll_mode: PollMode::Busy,
             shutdown: ShutdownHandle::default(),
             rss: None,
             udp_rss: None,
@@ -136,6 +145,13 @@ impl XdpApp {
 
     pub fn mode(mut self, mode: XdpMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Select reactor scheduling independently of the XDP attachment mode.
+    /// Defaults to busy polling. Readiness registration errors fail startup.
+    pub fn poll_mode(mut self, mode: PollMode) -> Self {
+        self.poll_mode = mode;
         self
     }
 
@@ -277,19 +293,24 @@ impl XdpApp {
         self.shutdown
             .state
             .send_modify(|state| state.worker_count = self.queues.len());
-        let ports = PortRegistries::default();
+        let mut resources = WorkerResources::default();
+        if self.poll_mode != PollMode::Busy {
+            for &queue in &self.queues {
+                resources.wakeups.insert(queue, Arc::new(Notify::new()));
+            }
+        }
         thread::scope(|scope| {
             let mut workers = Vec::new();
             let startup = (|| -> Result<()> {
                 for (&queue, fanout) in self.queues.iter().zip(fanouts) {
                     let (ready, received) = mpsc::sync_channel(1);
-                    let (app, ports, factory) = (&self, &ports, &factory);
+                    let (app, resources, factory) = (&self, &resources, &factory);
                     let worker = thread::Builder::new()
                         .name(format!("xdp-{queue}"))
                         .spawn_scoped(scope, move || {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    worker(app, queue, mac, fanout, ready, ports, factory)
+                                    worker(app, queue, mac, fanout, ready, resources, factory)
                                 }))
                                 .map_err(panic_error)
                                 .and_then(|result| result);
@@ -329,9 +350,10 @@ impl XdpApp {
 }
 
 #[derive(Default)]
-struct PortRegistries {
+struct WorkerResources {
     tcp: PortRegistry,
     udp: UdpPortRegistry,
+    wakeups: HashMap<u32, Arc<Notify>>,
 }
 
 fn interface_mac(interface: &str) -> Result<EthernetAddress> {
@@ -388,20 +410,22 @@ fn worker<F, Fut>(
     mac: EthernetAddress,
     fanout: Option<ArpFanout>,
     ready: SyncSender<()>,
-    ports: &PortRegistries,
+    resources: &WorkerResources,
     factory: &F,
 ) -> Result<()>
 where
     F: Fn(WorkerContext) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    if app.poll_mode != PollMode::Busy {
+        builder.enable_io();
+    }
+    let runtime = builder.enable_time().build()?;
     let (mut device, handle, result) = {
         let local = LocalSet::new();
         runtime.block_on(local.run_until(async {
-            let reactor = prepare_reactor(app, queue, mac, fanout, ports)?;
+            let reactor = prepare_reactor(app, queue, mac, fanout, resources)?;
             let handle = reactor.handle();
             let context = WorkerContext {
                 queue_id: queue,
@@ -455,10 +479,13 @@ fn prepare_reactor(
     queue: u32,
     mac: EthernetAddress,
     fanout: Option<ArpFanout>,
-    ports: &PortRegistries,
+    resources: &WorkerResources,
 ) -> Result<Reactor> {
     let mut device = XdpDevice::open_on_queue(&app.interface, queue, app.mode)?;
-    if let Some(fanout) = fanout {
+    if let Some(mut fanout) = fanout {
+        if app.poll_mode != PollMode::Busy {
+            fanout.set_wakeups(&resources.wakeups);
+        }
         device = device.with_arp_fanout(fanout)?;
     }
     let mut config = Config::new(mac.into());
@@ -476,8 +503,15 @@ fn prepare_reactor(
             .add_default_ipv4_route(gateway)
             .context("configure IPv4 default gateway")?;
     }
-    let mut reactor =
-        Reactor::new_with_port_registries(device, interface, ports.tcp.clone(), ports.udp.clone());
+    let mut reactor = Reactor::new_with_port_registries(
+        device,
+        interface,
+        resources.tcp.clone(),
+        resources.udp.clone(),
+    );
+    if let Some(threshold) = app.poll_mode.idle_threshold() {
+        reactor.enable_wait(threshold, resources.wakeups[&queue].clone())?;
+    }
     if let Some(rss) = &app.rss {
         reactor = reactor.with_rss(rss.clone())?;
     }

@@ -427,11 +427,15 @@ Advance timers and egress even when ingress is empty. Limit ingress work so a
 packet flood cannot indefinitely delay ACKs, retransmissions, shutdown, or
 application tasks.
 
-The reactor initially accepts the CPU cost of
-cooperative continuous polling. A later idle-wait implementation may use AF_XDP
-readiness, but must also wake for application-originated TX, shutdown,
-completions, and the next smoltcp timer deadline. RX readiness alone is not
-sufficient.
+The standalone reactor and default runner poll continuously. The Tokio runner's
+optional [waiting modes](Reference.md#worker-polling) register a duplicate
+AF_XDP descriptor for read readiness before worker startup completes. A wake
+checks the RX ring and clears cached readiness only after observing it empty;
+the next round checks again before any further wait. Kernel kicks via
+`XDP_USE_NEED_WAKEUP` are independent of this registration. TX writability
+does not guarantee completion, so workers keep polling with outstanding TX
+or buffered RX. A per-worker `Notify` retains a permit across races with
+application I/O, shutdown, and queue-zero ARP forwarding.
 
 Async sockets use smoltcp's send/receive wakers and expose
 `futures_io::AsyncRead`/`AsyncWrite`. `flush()` waits for acknowledgment and

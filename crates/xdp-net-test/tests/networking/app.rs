@@ -18,7 +18,7 @@ use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use smoltcp::wire::Ipv4Cidr;
 use tokio::sync::watch;
 use xdp_net::{
-    WorkerContext, XdpApp, XdpMode,
+    PollMode, WorkerContext, XdpApp, XdpMode,
     runtime::ReactorStats,
     tcp::{RssConfig, TcpListener, TcpOptions, TcpStream},
     udp::{UdpOptions, UdpSocket},
@@ -67,9 +67,19 @@ async fn client_echo(stream: TcpStream) -> Result<()> {
 
 #[test]
 fn completed_queue_zero_application_keeps_arp_alive() -> Result<()> {
+    queue_zero_arp(PollMode::Busy)
+}
+
+#[test]
+fn interrupt_polling_keeps_arp_alive_after_queue_zero_callback() -> Result<()> {
+    queue_zero_arp(PollMode::Interrupt)
+}
+
+fn queue_zero_arp(mode: PollMode) -> Result<()> {
     multi_queue_tcp_topology(|network| {
         let steering = TcpSteering::new(&[(47001, 1)])?;
         let app = XdpApp::new("server0", ADDRESS)
+            .poll_mode(mode)
             .queues([1, 0])
             .mode(XdpMode::Native);
         let (ready, received) = mpsc::sync_channel(1);
@@ -136,6 +146,46 @@ fn completed_queue_zero_application_keeps_arp_alive() -> Result<()> {
             "XdpApp left XDP attached"
         );
         Ok(())
+    })
+}
+
+#[test]
+fn interrupt_polling_connect_and_timeout_without_tcp_ingress() -> Result<()> {
+    topology(false, |network| {
+        let mut impairment = peer::Impairment::new("tcp")?;
+        network.run_in_server(|| {
+            XdpApp::new("server0", ADDRESS)
+                .poll_mode(PollMode::Interrupt)
+                .run(|worker| async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let before = worker.reactor.statistics();
+                    let connect = TcpStream::connect(
+                        &worker.reactor,
+                        SocketAddrV4::new(CLIENT, 8001),
+                        TcpOptions {
+                            timeout: Some(Duration::from_millis(250)),
+                            ..TcpOptions::default()
+                        },
+                    );
+                    let result = tokio::time::timeout(Duration::from_secs(2), connect).await?;
+                    ensure!(
+                        matches!(result, Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+                        "expected a stack TCP timeout"
+                    );
+                    let after = worker.reactor.statistics();
+                    ensure!(
+                        after.software_wakes > before.software_wakes,
+                        "connect did not wake the idle worker"
+                    );
+                    ensure!(
+                        after.timer_wakes > before.timer_wakes,
+                        "no timer wake during connect"
+                    );
+                    Ok(())
+                })
+        })?;
+        ensure!(impairment.stats()?.1 > 0, "no TCP replies were dropped");
+        impairment.finish()
     })
 }
 
