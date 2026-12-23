@@ -138,6 +138,65 @@ TCP active connects require an opt-in RSS placement policy and otherwise return
 clients require their own UDP RSS policy.
 The core device/reactor/TCP/UDP APIs remain usable without Tokio.
 
+### Worker polling
+
+`XdpApp::poll_mode` applies to every queue and is independent of generic
+versus native XDP attachment. `PollMode::Busy` (default) continuously polls
+and yields. `PollMode::Interrupt` waits after one idle round; adaptive mode
+counts consecutive idle reactor rounds, not packets or elapsed time:
+
+```rust
+use std::num::NonZeroU32;
+use xdp_net::{PollMode, XdpApp};
+
+let app = XdpApp::new("server0", "192.0.2.2/24".parse().unwrap())
+    .poll_mode(PollMode::Adaptive {
+        idle_poll_threshold: NonZeroU32::new(64).unwrap(),
+    });
+```
+
+The runner uses Tokio and Linux AF_XDP read readiness, not direct control
+of NIC interrupts. Registration failure stops startup. An idle worker wakes
+for RX, application work, forwarded ARP, shutdown, or the earliest smoltcp
+or closing-socket deadline. A 10 ms safety timer also rechecks progress;
+this is not a latency guarantee. Each wait restarts the idle count.
+Pending TX, buffered RX and runnable application tasks can still keep a
+worker busy. `worker.reactor.statistics()` reports `rounds`, `rx_wakes`
+(readiness wakes with new packets), `software_wakes` (coalesced notifications)
+and `timer_wakes` (including safety rechecks).
+
+### Custom executors
+
+`NetworkPoller<R>` supports all three policies without the `tokio` feature.
+Construct it on the owning thread and drive it alongside the local socket
+tasks. `Reactor::run()` remains the simpler continuous polling option.
+
+```rust
+use xdp_net::{PollMode, runtime::{NetworkPoller, Reactor, Runtime}};
+
+fn start<R: Runtime>(runtime: R, reactor: Reactor) -> anyhow::Result<NetworkPoller<R>> {
+    NetworkPoller::new(runtime, reactor, PollMode::Interrupt)
+}
+```
+
+Use `network.handle()` before moving `network.run()` to a local executor.
+Request shutdown through the handle; the future drains TX and returns the
+device. Alternatively, call `network.poll_network(cx)` from a custom scheduling
+loop. `Ready(())` means check `is_finished()` or schedule another turn after
+yielding. `Pending` means all network wakeups are registered. Propagate errors
+and drop the poller on failure. Do not block the worker or move the poller
+between threads.
+
+Implement [Runtime and FdNotifier](../crates/xdp-net/src/runtime/notifier.rs)
+with the executor's monotonic clock, cancellable absolute timers and readable
+FD registration. No `Send` or `Sync` bounds are required. The descriptor is
+borrowed; own any duplicate needed, and do not read packets through the FD.
+On readiness, invoke the supplied ring check once. Only acknowledge the
+observed edge if the check succeeds and finds no packets. Stack timers use
+the runtime clock; orphan cleanup and shared port holds use real elapsed time.
+With the `tokio` feature, `xdp_net::TokioRuntime` supplies this adapter inside
+a Tokio runtime with I/O and time enabled. `XdpApp` handles this automatically.
+
 ### TCP bridge for external runtimes
 
 The optional `tokio` feature also exposes
@@ -477,6 +536,10 @@ sudo -A target/debug/examples/tcp_echo_server server0 \
 
 # Optional default gateway for peers outside the configured subnet.
 sudo -A target/debug/examples/tcp_echo_server server0 --gateway 192.0.2.1
+
+# Wait immediately when idle, or after a burst of idle polls (default 64).
+sudo -A target/debug/examples/tcp_echo_server server0 --poll-mode interrupt
+sudo -A target/debug/examples/tcp_echo_server server0 --poll-mode adaptive --idle-poll-threshold 32
 ```
 
 Use a **dedicated** interface in place of `server0`, never the host's uplink.
@@ -506,8 +569,7 @@ write half. On server shutdown, remaining tasks are explicitly cancelled,
 connections are aborted, TX is drained, and workers are joined; it is not a
 graceful application-drain protocol. The runner handles worker/ARP lifetime and
 startup rollback; the example keeps only CLI parsing, process signal handling,
-and echo logic. Each callback announces its listener's readiness. The runner
-still busy-polls and does not establish production NIC ownership or performance.
+and echo logic. Each callback announces its listener's readiness.
 
 ## Passive ARP queue observer
 
@@ -609,7 +671,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 79 cases are defined in
+All 83 cases are defined in
 [the Rust integration target](../crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](../crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -624,7 +686,11 @@ Rust thread inside its namespace, not as an external diagnostic process.
 The test thread enters the client namespace and restores its original
 namespace on cleanup.
 
-### UDP: 10 cases
+### UDP: 12 cases
+
+- Interrupt and adaptive workers use less than half a core during a 150 ms
+  idle interval, follow the selected round threshold, and repeatedly wake
+  on AF_XDP readiness and application sends between quiet periods.
 
 - Independent Linux/XDP request/echo exchanges preserve empty, odd-sized, and
   maximum-size datagrams, source/local-destination metadata, and more than
@@ -703,10 +769,13 @@ cancelled sends/receives, truncation consumption, exact bridge overflow counts,
 native metadata, fixed-peer filtering, setup guards, port release, and concurrent
 receive failure wakeups.
 
-### General application runner: 14 cases
+### General application runner: 16 cases
 
 - Server callbacks with a completed queue-zero application while its reactor
-  still serves ARP needed by queue one's exact 1 MiB echo.
+  still serves ARP needed by queue one's exact 1 MiB echo in busy and
+  interrupt modes.
+- An interrupt-mode active open wakes an idle worker and reaches the TCP
+  timeout with replies blocked but ARP enabled.
 - A single-queue client callback actively connects to Linux and echoes 1 MiB.
 - An optional default gateway preserves direct on-link delivery even when the
   configured gateway is absent.
@@ -982,8 +1051,9 @@ Paired RX remains queued when no reply buffer is available.
 
 `runtime::Reactor` owns the device/interface and drives completions, refills,
 bounded ingress, egress, and timers with cooperative yields. The core library
-has no mandatory Tokio dependency; only the optional `XdpApp` runner uses Tokio.
-It currently polls continuously even while idle.
+has no mandatory Tokio dependency; the runner, bridges and Tokio adapter are optional.
+Standalone `Reactor::run()` polls continuously even while idle. See
+[worker polling](#worker-polling) and [custom executors](#custom-executors) for waiting modes.
 
 Use `TcpListener`/`TcpStream` on one thread. In Tokio, use a current-thread
 runtime. If spawning reactor/connection tasks, use `LocalSet` and

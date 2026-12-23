@@ -88,6 +88,9 @@ pub mod udp;
 #[cfg(feature = "tokio")]
 pub use app::{ShutdownHandle, WorkerContext, XdpApp};
 pub use device::XdpDevice;
+pub use runtime::PollMode;
+#[cfg(feature = "tokio")]
+pub use runtime::TokioRuntime;
 
 use std::{collections::VecDeque, io};
 
@@ -422,6 +425,20 @@ impl PacketSocket {
 
     pub(crate) fn interface_identity(&self) -> InterfaceIdentity {
         self.identity
+    }
+
+    fn readiness_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+
+        // SAFETY: xsk-rs owns the socket throughout this borrow.
+        let fd = unsafe { BorrowedFd::borrow_raw(self.rx.fd().as_raw_fd()) };
+        let nonblocking: libc::c_int = 1;
+        // SAFETY: FIONBIO reads one int and the fd is live. The queue
+        // only uses nonblocking kicks and ring I/O.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONBIO, &nonblocking) } < 0 {
+            return Err(io::Error::last_os_error()).context("set AF_XDP nonblocking");
+        }
+        Ok(fd)
     }
 
     /// Copy a packet into a free TX frame and queue it for submission.

@@ -20,6 +20,8 @@ Each crate guide includes server and client examples:
 Use path dependencies from this checkout; the crates are not published.
 Native sockets stay on their owning worker's thread. The Tokio runner supplies
 a reactor and LocalSet per queue; bridges support external Tokio tasks.
+The [core poller](docs/Reference.md#custom-executors) supports busy, interrupt,
+and adaptive polling without Tokio.
 
 ## Quick start
 
@@ -85,7 +87,8 @@ See the [TCP client](crates/xdp-net/README.md#tcp-client) and the
 
 ## Current limits
 
-- AF_XDP uses copy mode; reactors continuously poll, including while idle.
+- AF_XDP uses copy mode. Busy polling is the default; the runner also supports
+  [interrupt and adaptive polling](docs/Reference.md#worker-polling).
 - Multi-queue TCP/UDP requires stable receive steering and all network ARP on
   queue zero. HTTP/gRPC acceptance currently covers single-queue operation.
 - Veth tests do not establish physical-NIC RSS, zero-copy, or production performance.

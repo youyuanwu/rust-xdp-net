@@ -64,6 +64,10 @@ impl XdpDevice {
         self.fanout.is_some()
     }
 
+    pub(crate) fn arp_wake(&self) -> Option<std::sync::Arc<crate::runtime::Signal>> {
+        self.fanout.as_ref().and_then(ArpFanout::receiver_wake)
+    }
+
     pub(crate) fn queue_id(&self) -> u32 {
         self.queue_id
     }

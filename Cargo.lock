@@ -1331,6 +1331,7 @@ name = "xdp-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "atomic-waker",
  "clap",
  "futures-io",
  "futures-util",

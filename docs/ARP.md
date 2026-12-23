@@ -141,6 +141,10 @@ one push per destination, without spinning for space. The lock-free claim is
 for ARP transport, not the whole process: setup/teardown, error formatting,
 test lifecycle/control channels, the executor, and kernel operations are outside
 that guarantee. Test control channels remain standard-library bounded channels.
+Each successful push also signals the destination through an atomic flag and
+`AtomicWaker`. Waiting pollers register their waker before checking the flag;
+busy workers don't register. These coalesced executor wakes are outside the
+ring's lock-free guarantee; the ring retains the data.
 
 A full inbox drops only that destination's copy and increments
 `ArpStats::overflow`. Fan-out continues to other consumers, and queue zero still

@@ -335,6 +335,7 @@ impl UdpSocket {
                 }
                 SendError::Unaddressable => io::Error::new(io::ErrorKind::AddrNotAvailable, error),
             })?;
+        shared.notify();
         Ok(data.len())
     }
 

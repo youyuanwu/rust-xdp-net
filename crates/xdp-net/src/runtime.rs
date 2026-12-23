@@ -1,4 +1,16 @@
-//! Cooperative, thread-local networking. No executor or blocking polling is used.
+//! Cooperative, thread-local networking. [`Reactor::run`] busy polls.
+//! Use [`NetworkPoller`] for executor-independent readiness and timer waits.
+
+mod notifier;
+mod polling;
+#[cfg(feature = "tokio")]
+mod tokio;
+
+pub(crate) use notifier::Signal;
+pub use notifier::{FdNotifier, Runtime};
+pub use polling::{NetworkPoller, PollMode};
+#[cfg(feature = "tokio")]
+pub use tokio::{TokioFdNotifier, TokioRuntime};
 
 use std::{
     cell::RefCell,
@@ -6,6 +18,7 @@ use std::{
     future::poll_fn,
     io,
     rc::Rc,
+    sync::Arc,
     task::{Poll, Waker},
     time::{Duration, Instant},
 };
@@ -38,6 +51,7 @@ pub(crate) struct Shared {
     pub(crate) interface: Interface,
     pub(crate) sockets: SocketSet<'static>,
     pub(crate) started: Instant,
+    pub(crate) stack_time: StackInstant,
     pub(crate) ports: PortRegistry,
     pub(crate) udp_ports: crate::udp::PortRegistry,
     pub(crate) queue_id: u32,
@@ -55,7 +69,8 @@ pub(crate) struct Shared {
     orphans: Vec<Orphan>,
     failure: Option<String>,
     #[cfg(feature = "tokio")]
-    failure_signal: tokio::sync::watch::Sender<Option<String>>,
+    failure_signal: tokio::FailureSignal,
+    wake: Option<Arc<Signal>>,
     shutdown: bool,
     stopped: bool,
     statistics: ReactorStats,
@@ -87,6 +102,7 @@ impl Shared {
             interface,
             sockets: SocketSet::new(vec![]),
             started: Instant::now(),
+            stack_time: StackInstant::ZERO,
             ports,
             udp_ports,
             queue_id,
@@ -104,10 +120,17 @@ impl Shared {
             orphans: Vec::new(),
             failure: None,
             #[cfg(feature = "tokio")]
-            failure_signal: tokio::sync::watch::channel(None).0,
+            failure_signal: tokio::FailureSignal::default(),
+            wake: None,
             shutdown: false,
             stopped: false,
             statistics: ReactorStats::default(),
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Some(wake) = &self.wake {
+            wake.notify();
         }
     }
 
@@ -160,12 +183,13 @@ impl Shared {
             deadline: Instant::now() + timeout,
             resetting,
         });
+        self.notify();
     }
 
     pub(crate) fn fail(&mut self, message: String) {
         if self.failure.is_none() {
             #[cfg(feature = "tokio")]
-            self.failure_signal.send_replace(Some(message.clone()));
+            self.failure_signal.fail(&message);
             self.failure = Some(message);
             for (handle, socket) in self.sockets.iter_mut() {
                 match socket {
@@ -301,6 +325,12 @@ impl Shared {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReactorStats {
     pub rounds: u64,
+    /// AF_XDP readiness wakes that brought packets into the local RX queue.
+    pub rx_wakes: u64,
+    /// Coalesced notifications from application operations or ARP sharing.
+    pub software_wakes: u64,
+    /// Stack, cleanup, or safety timer expirations while waiting.
+    pub timer_wakes: u64,
     pub frames: FrameCounts,
     pub counters: Counters,
     pub arp: ArpStats,
@@ -316,19 +346,6 @@ pub struct ReactorHandle {
 }
 
 impl ReactorHandle {
-    #[cfg(feature = "tokio")]
-    pub(crate) async fn failed(&self) -> io::Error {
-        let mut receiver = self.shared.borrow().failure_signal.subscribe();
-        let message = receiver
-            .wait_for(|message| message.is_some())
-            .await
-            .expect("reactor handle retains a failure sender")
-            .as_ref()
-            .expect("failure is set")
-            .clone();
-        io::Error::new(io::ErrorKind::BrokenPipe, message)
-    }
-
     pub fn statistics(&self) -> ReactorStats {
         self.shared.borrow().statistics
     }
@@ -337,10 +354,10 @@ impl ReactorHandle {
     pub(crate) fn record_device_statistics(&self, device: &XdpDevice) {
         let mut shared = self.shared.borrow_mut();
         shared.statistics = ReactorStats {
-            rounds: shared.statistics.rounds,
             frames: device.packet_socket().frame_counts(),
             counters: device.packet_socket().counters(),
             arp: device.arp_stats(),
+            ..shared.statistics
         };
     }
 
@@ -365,6 +382,7 @@ impl ReactorHandle {
             io::Error::new(io::ErrorKind::InvalidInput, "stack clock advance overflow")
         })?;
         shared.started = started;
+        shared.notify();
         Ok(())
     }
 
@@ -383,6 +401,7 @@ impl ReactorHandle {
             )
         })?;
         *control = paused;
+        shared.notify();
         Ok(())
     }
 
@@ -407,6 +426,7 @@ impl ReactorHandle {
             ));
         }
         *requested = true;
+        shared.notify();
         Ok(())
     }
 
@@ -419,6 +439,7 @@ impl ReactorHandle {
         let mut shared = self.shared.borrow_mut();
         shared.shutdown = true;
         shared.fail("reactor shutdown requested".into());
+        shared.notify();
     }
 }
 
@@ -528,7 +549,7 @@ impl Reactor {
         Ok(self)
     }
 
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self, now: Instant) -> Result<bool> {
         let device = self
             .device
             .as_mut()
@@ -543,31 +564,44 @@ impl Reactor {
             }
         }
         let timestamp = StackInstant::from_micros(
-            i64::try_from(shared.started.elapsed().as_micros())
+            i64::try_from(now.duration_since(shared.started).as_micros())
                 .context("reactor clock overflow")?,
         );
+        shared.stack_time = timestamp;
         let Shared {
             interface, sockets, ..
         } = &mut *shared;
         interface.poll_maintenance(timestamp);
+        let mut ingress = false;
         for _ in 0..RING_SIZE {
             if interface.poll_ingress_single(timestamp, device, sockets)
                 == PollIngressSingleResult::None
             {
                 break;
             }
+            ingress = true;
         }
         interface.poll_egress(timestamp, device, sockets);
         shared.wake_udp_send_waiters();
         device.progress()?;
         shared.reap()?;
+        let counters = device.packet_socket().counters();
+        let frames = device.packet_socket().frame_counts();
+        // EPOLLOUT indicates space, not completion. Keep reclaiming TX,
+        // including when RX is blocked on a paired TX token.
+        let active = ingress
+            || frames.rx_ready != 0
+            || frames.tx_free != POOL_SIZE
+            || counters.tx_queued != shared.statistics.counters.tx_queued
+            || counters.tx_completed != shared.statistics.counters.tx_completed;
         shared.statistics = ReactorStats {
             rounds: shared.statistics.rounds + 1,
-            frames: device.packet_socket().frame_counts(),
-            counters: device.packet_socket().counters(),
+            frames,
+            counters,
             arp: device.arp_stats(),
+            ..shared.statistics
         };
-        Ok(())
+        Ok(active)
     }
 
     /// Run until shutdown, returning the device for final ownership/statistics checks.
@@ -578,41 +612,25 @@ impl Reactor {
     /// directly or abort its spawned task to cancel; dropping a JoinHandle only detaches.
     /// Dropping/cancelling this future also wakes sockets, but cannot flush packets.
     pub async fn run(mut self) -> Result<XdpDevice> {
-        self.drive(true).await?;
-        Ok(self.device.take().expect("device is present"))
-    }
-
-    #[cfg(feature = "tokio")]
-    pub(crate) async fn run_retaining_device(mut self) -> (XdpDevice, Result<()>) {
-        // The runner cancels local tasks before draining this retained device.
-        let result = self.drive(false).await;
-        self.handle
-            .record_device_statistics(self.device.as_ref().expect("device is present"));
-        (self.device.take().expect("device is present"), result)
-    }
-
-    async fn drive(&mut self, drain_tx: bool) -> Result<()> {
         loop {
-            if let Err(error) = self.tick() {
-                self.handle
-                    .shared
-                    .borrow_mut()
-                    .fail(format!("reactor failed: {error:#}"));
-                return Err(error);
-            }
-            if self.handle.shared.borrow().shutdown {
-                let counts = self
-                    .device
-                    .as_ref()
-                    .expect("device is present")
-                    .packet_socket()
-                    .frame_counts();
-                if !drain_tx || counts.tx_free == POOL_SIZE {
-                    return Ok(());
-                }
+            self.tick(Instant::now()).inspect_err(|e| self.fail(e))?;
+            if self.finished(true) {
+                return Ok(self.device.take().expect("device is present"));
             }
             yield_now().await;
         }
+    }
+
+    fn finished(&self, drain_tx: bool) -> bool {
+        let shared = self.handle.shared.borrow();
+        shared.shutdown && (!drain_tx || shared.statistics.frames.tx_free == POOL_SIZE)
+    }
+
+    fn fail(&self, error: &anyhow::Error) {
+        self.handle
+            .shared
+            .borrow_mut()
+            .fail(format!("reactor failed: {error:#}"));
     }
 }
 

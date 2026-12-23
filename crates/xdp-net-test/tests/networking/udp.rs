@@ -1,6 +1,7 @@
 use std::{
     io,
     net::{SocketAddr, SocketAddrV4, UdpSocket as LinuxSocket},
+    num::NonZeroU32,
     sync::{Barrier, mpsc},
     thread,
     time::{Duration, Instant},
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use smoltcp::wire::Ipv4Cidr;
 use tokio::{sync::watch, time::timeout};
 use xdp_net::{
-    XdpApp, XdpMode,
+    PollMode, XdpApp, XdpMode,
     runtime::ReactorStats,
     tcp::{TcpListener, TcpOptions},
     udp::{MAX_DATAGRAM_SIZE, RssConfig as UdpRssConfig, UdpOptions, UdpSocket},
@@ -88,6 +89,91 @@ fn payloads() -> impl Iterator<Item = Vec<u8>> {
                 .map(|offset| (offset as u8).wrapping_mul(31) ^ index as u8)
                 .collect()
         })
+}
+
+fn thread_cpu_time() -> io::Result<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the calling worker owns the writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+}
+
+#[test]
+fn interrupt_polling_idle_and_repeated_udp_wakes() -> Result<()> {
+    idle_udp(PollMode::Interrupt, 1)
+}
+
+#[test]
+fn adaptive_polling_idle_and_repeated_udp_wakes() -> Result<()> {
+    idle_udp(
+        PollMode::Adaptive {
+            idle_poll_threshold: NonZeroU32::new(8).unwrap(),
+        },
+        8,
+    )
+}
+
+fn idle_udp(mode: PollMode, threshold: u64) -> Result<()> {
+    topology(false, |network| {
+        let peer = linux_socket(CLIENT)?;
+        let SocketAddr::V4(remote) = peer.local_addr()? else {
+            anyhow::bail!("expected IPv4 peer");
+        };
+        let (ready, received) = mpsc::sync_channel(1);
+        network.with_app(
+            XdpApp::new("server0", ADDRESS).poll_mode(mode),
+            move |worker| {
+                let ready = ready.clone();
+                async move {
+                    let mut socket = UdpSocket::bind(&worker.reactor, PORT, UdpOptions::default())?;
+                    let start = Instant::now();
+                    let cpu = thread_cpu_time()?;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let used = thread_cpu_time()? - cpu;
+                    let wall = start.elapsed();
+                    let idle = worker.reactor.statistics();
+                    eprintln!("{mode:?} idle: {used:?} CPU in {wall:?}, {idle:?}");
+                    ensure!(used < wall / 2, "worker busy while idle");
+                    ensure!(
+                        idle.timer_wakes > 0
+                            && idle.rounds >= threshold * idle.timer_wakes
+                            && idle.rounds <= threshold * (idle.timer_wakes + 1),
+                        "incorrect idle round count: {idle:?}"
+                    );
+                    ready.try_send(())?;
+                    let mut buffer = [0; 1];
+                    for n in 0..5 {
+                        let (len, _) = timeout(DEADLINE, socket.recv_from(&mut buffer)).await??;
+                        ensure!(len == 1 && buffer == [n], "unexpected datagram");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        socket.send_to(&buffer, remote).await?;
+                    }
+                    let (len, _) = timeout(DEADLINE, socket.recv_from(&mut buffer)).await??;
+                    ensure!(len == 1 && buffer == [5], "missing completion");
+                    let stats = worker.reactor.statistics();
+                    ensure!(
+                        stats.rx_wakes >= 2 && stats.software_wakes >= 2,
+                        "missing readiness or send wakes: {stats:?}"
+                    );
+                    Ok(())
+                }
+            },
+            |_| {
+                received.recv_timeout(DEADLINE)?;
+                for n in 0..5 {
+                    thread::sleep(Duration::from_millis(25));
+                    exchange(&peer, &[n])?;
+                }
+                peer.send_to(&[5], (SERVER, PORT))?;
+                Ok(())
+            },
+        )
+    })
 }
 
 #[test]

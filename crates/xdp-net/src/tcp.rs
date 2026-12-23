@@ -6,7 +6,7 @@ use std::{
     net::SocketAddrV4,
     pin::Pin,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures_io::{AsyncRead, AsyncWrite};
@@ -190,7 +190,7 @@ impl TcpStream {
         remote: SocketAddrV4,
         options: TcpOptions,
     ) -> io::Result<Self> {
-        let handle = {
+        let (handle, started) = {
             let mut shared = reactor.shared.borrow_mut();
             shared.check()?;
             if !shared.active_open_supported && shared.rss.is_none() {
@@ -226,14 +226,14 @@ impl TcpStream {
                     (local, lease.port()),
                 )
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            shared.add_socket(socket, lease)
+            shared.notify();
+            (shared.add_socket(socket, lease), shared.stack_time)
         };
         let stream = Self {
             reactor: reactor.clone(),
             handle,
             write_closed: false,
         };
-        let started = Instant::now();
         poll_fn(|cx| {
             let mut shared = stream.reactor.shared.borrow_mut();
             shared.check()?;
@@ -241,10 +241,10 @@ impl TcpStream {
             match socket.state() {
                 State::Established | State::CloseWait => Poll::Ready(Ok(())),
                 State::Closed => {
-                    let kind = if options
-                        .timeout
-                        .is_some_and(|timeout| started.elapsed() >= timeout)
-                    {
+                    let kind = if options.timeout.is_some_and(|timeout| {
+                        Duration::from_micros((shared.stack_time - started).total_micros())
+                            >= timeout
+                    }) {
                         io::ErrorKind::TimedOut
                     } else {
                         io::ErrorKind::ConnectionRefused
@@ -310,7 +310,10 @@ impl AsyncRead for TcpStream {
                 socket.register_recv_waker(cx.waker());
                 Poll::Pending
             }
-            Ok(length) => Poll::Ready(Ok(length)),
+            Ok(length) => {
+                shared.notify();
+                Poll::Ready(Ok(length))
+            }
             Err(RecvError::Finished) => Poll::Ready(Ok(0)),
             Err(RecvError::InvalidState) => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionReset,
@@ -343,7 +346,10 @@ impl AsyncWrite for TcpStream {
                 socket.register_send_waker(cx.waker());
                 Poll::Pending
             }
-            Ok(length) => Poll::Ready(Ok(length)),
+            Ok(length) => {
+                shared.notify();
+                Poll::Ready(Ok(length))
+            }
             Err(error) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error))),
         }
     }
@@ -373,12 +379,10 @@ impl AsyncWrite for TcpStream {
         }
         match self.as_mut().poll_flush(cx) {
             Poll::Ready(Ok(())) => {
-                self.reactor
-                    .shared
-                    .borrow_mut()
-                    .sockets
-                    .get_mut::<tcp::Socket>(self.handle)
-                    .close();
+                let mut shared = self.reactor.shared.borrow_mut();
+                shared.sockets.get_mut::<tcp::Socket>(self.handle).close();
+                shared.notify();
+                drop(shared);
                 self.write_closed = true;
                 Poll::Ready(Ok(()))
             }
@@ -418,6 +422,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
         task::{Wake, Waker},
+        time::Instant,
     };
 
     struct TestNetwork {

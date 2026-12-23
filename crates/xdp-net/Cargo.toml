@@ -7,11 +7,12 @@ description = "Bounded, owned packet I/O over AF_XDP"
 publish = false
 
 [features]
-tokio = ["dep:tokio", "tokio/io-util", "dep:futures-util"]
+tokio = ["dep:tokio", "tokio/io-util", "tokio/net", "dep:futures-util"]
 test-util = []
 
 [dependencies]
 anyhow.workspace = true
+atomic-waker.workspace = true
 futures-io.workspace = true
 futures-util = { workspace = true, optional = true }
 libc.workspace = true

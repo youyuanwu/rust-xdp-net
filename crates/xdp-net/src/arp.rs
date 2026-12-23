@@ -1,7 +1,11 @@
 //! Queue-zero ARP-reply distribution over bounded lock-free SPSC rings.
 
-use std::sync::atomic::{Ordering, fence};
+use std::sync::{
+    Arc,
+    atomic::{Ordering, fence},
+};
 
+use crate::runtime::Signal;
 use anyhow::{Result, bail, ensure};
 use rtrb::{Consumer, Producer, RingBuffer};
 use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetFrame, EthernetProtocol};
@@ -20,9 +24,15 @@ pub struct ArpStats {
     pub unexpected_queue: u64,
 }
 
+struct Destination {
+    queue: u32,
+    ring: Producer<[u8; ARP_FRAME_SIZE]>,
+    wake: Arc<Signal>,
+}
+
 enum Endpoint {
-    Producer(Vec<(u32, Producer<[u8; ARP_FRAME_SIZE]>)>),
-    Consumer(Consumer<[u8; ARP_FRAME_SIZE]>),
+    Producer(Vec<Destination>),
+    Consumer(Consumer<[u8; ARP_FRAME_SIZE]>, Arc<Signal>),
 }
 
 /// Queue zero's reply producers or one other queue's bounded reply consumer.
@@ -56,8 +66,13 @@ impl ArpFanout {
                 Endpoint::Producer(Vec::new())
             } else {
                 let (producer, consumer) = RingBuffer::new(ARP_INBOX_CAPACITY);
-                producers.push((queue, producer));
-                Endpoint::Consumer(consumer)
+                let wake = Arc::new(Signal::default());
+                producers.push(Destination {
+                    queue,
+                    ring: producer,
+                    wake: wake.clone(),
+                });
+                Endpoint::Consumer(consumer, wake)
             };
             endpoints.push(Self {
                 queue,
@@ -79,6 +94,13 @@ impl ArpFanout {
 
     pub fn stats(&self) -> ArpStats {
         self.stats
+    }
+
+    pub(crate) fn receiver_wake(&self) -> Option<Arc<Signal>> {
+        match &self.endpoint {
+            Endpoint::Producer(_) => None,
+            Endpoint::Consumer(_, wake) => Some(wake.clone()),
+        }
     }
 
     pub(crate) fn forward(&mut self, bytes: &[u8]) -> Result<()> {
@@ -107,13 +129,16 @@ impl ArpFanout {
         // Strip Ethernet padding; never copy UMEM ownership or unchecked lengths.
         let mut copy = [0; ARP_FRAME_SIZE];
         copy.copy_from_slice(&bytes[..ARP_FRAME_SIZE]);
-        for (queue, peer) in peers {
-            if peer.is_abandoned() {
+        for peer in peers {
+            if peer.ring.is_abandoned() {
                 self.stats.disconnected += 1;
-                bail!("ARP queue 0 -> queue {queue}: disconnected");
+                bail!("ARP queue 0 -> queue {}: disconnected", peer.queue);
             }
-            match peer.push(copy) {
-                Ok(()) => self.stats.forwarded += 1,
+            match peer.ring.push(copy) {
+                Ok(()) => {
+                    self.stats.forwarded += 1;
+                    peer.wake.notify();
+                }
                 Err(rtrb::PushError::Full(_)) => {
                     self.stats.overflow += 1;
                 }
@@ -123,7 +148,7 @@ impl ArpFanout {
     }
 
     pub(crate) fn receive(&mut self) -> Result<Option<[u8; ARP_FRAME_SIZE]>> {
-        let Endpoint::Consumer(inbox) = &mut self.endpoint else {
+        let Endpoint::Consumer(inbox, _) = &mut self.endpoint else {
             return Ok(None);
         };
         // Check before popping so a final queued reply is drained before disconnect.
@@ -202,6 +227,19 @@ mod tests {
         assert_eq!(first.stats().forwarded, (ARP_INBOX_CAPACITY * 2) as u64);
         assert_eq!(other.stats().forwarded, 0);
         assert_eq!(second.stats().forwarded, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn forwarded_reply_wakes_a_late_waiter_on_each_queue() -> Result<()> {
+        let mut endpoints = ArpFanout::new(&[7, 0, 2])?;
+        endpoints[1].forward(&reply())?;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for index in [0, 2] {
+            let wake = endpoints[index].receiver_wake().unwrap();
+            assert!(wake.poll(&mut cx).is_ready());
+            assert!(wake.poll(&mut cx).is_pending());
+        }
         Ok(())
     }
 
