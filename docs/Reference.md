@@ -640,6 +640,62 @@ target/debug/xtask run 'test(cancelled) or test(reset)'
 Listing does not require sudo. A run matching no tests fails rather than
 reporting success.
 
+### Machine-wide test snapshot
+
+On a dedicated Linux test host, an administrator can approve **one fixed
+build** for repeated runs. The tests still need root at runtime to create
+namespaces, configure veths and load XDP programs. This is not required by CI
+and does not change `xtask run`.
+
+1. From a trusted, reviewed checkout, build the archive **without sudo**.
+   Use an explicit build directory if a parent workspace overrides Cargo's
+   target directory.
+
+   ```sh
+   CARGO_TARGET_DIR="$PWD/target" cargo run -p xtask --locked -j 1 -- archive
+   ```
+
+2. Have an administrator verify the installer, binaries, archive and profile
+   before running the [installer](../xtask/install-snapshot.sh). They will run
+   as root; do not install from an untrusted build or a shared writable checkout.
+
+   ```sh
+   sudo -A /bin/sh xtask/install-snapshot.sh "$PWD/target/debug/xtask" "$(command -v cargo-nextest)"
+   ```
+
+   This copies the runner, nextest, archive, workspace manifest and profile
+   into a new root-owned directory under `/usr/local/libexec/xdp-net-tests`.
+   It lists the tests before switching `current`. Inspect `current/tests.txt`
+   and `current/SHA256SUMS`. The installer does not change sudo policy.
+
+3. To permit passwordless execution, an administrator can use
+   `sudo -A visudo -f /etc/sudoers.d/xdp-net-tests` to authorize a specific
+   account (replace `testuser`). The filtered command requires sudo 1.9.10+
+   for argument regex support. Validate the policy with `sudo -A visudo -c`.
+
+   ```sudoers
+   testuser ALL=(root) NOPASSWD:NOSETENV: /usr/local/libexec/xdp-net-tests/current/xtask --snapshot, /usr/local/libexec/xdp-net-tests/current/xtask ^--snapshot [A-Za-z0-9_\:]+$
+   ```
+
+   Never grant passwordless access to a checkout, Cargo, unrestricted
+   `xtask`, `--execute`, or nextest. The restricted entry point clears the
+   environment, remaps the workspace to the installed directory, and accepts
+   only an optional test-name substring, not arbitrary paths or expressions.
+
+4. Run the approved suite or a subset from the normal account:
+
+   ```sh
+   target/debug/xtask run-installed
+   target/debug/xtask run-installed arp::
+   target/debug/xtask run-installed multi_queue::socket_lifecycle
+   ```
+
+   These commands still invoke sudo, but the rule above removes the password
+   prompt. They never rebuild or run a local archive. The same timeout and
+   per-run namespace cleanup apply. To approve changed code, repeat steps 1
+   and 2; existing runs retain their original snapshot. Retire old generations
+   only after their runs exit. To revoke access, remove the rule with `visudo`.
+
 ### Native nextest commands
 
 The archive can also be created or inspected without the convenience runner:

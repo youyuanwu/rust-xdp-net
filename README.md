@@ -109,6 +109,8 @@ target/debug/xtask run
 
 Networking tests require cargo-nextest and namespace/veth tools. The runner
 requests sudo only for execution, not compilation, and uses disposable interfaces.
+For repeated runs of an approved build without repeated password prompts, see
+the optional [machine-wide snapshot](docs/Reference.md#machine-wide-test-snapshot).
 See [test setup and filtering](docs/Reference.md#build-once-run-the-archive),
 [coverage](docs/Reference.md#what-the-tests-verify), and
 [CI](.github/workflows/ci.yml).
