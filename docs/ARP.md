@@ -1,6 +1,6 @@
 # Multi-queue ARP design
 
-Status: implemented queue-zero, lock-free ARP transport for IPv4/Ethernet.
+Status: implemented single-producer, lock-free ARP transport for IPv4/Ethernet.
 Two-queue TCP and cross-queue neighbor resolution, expiry, and re-resolution
 are verified on isolated native-XDP/copy-mode veths, for on-link and gateway
 neighbors. Transient inbox overflow recovery under TCP traffic and fatal
@@ -14,7 +14,7 @@ serve the same MAC/IP identity. TCP steering can deliver a connection to worker
 1 while its ARP reply arrives on worker 0. Successful TCP steering alone does
 not make the needed IP-to-MAC mapping available to every stack.
 
-**Queue zero distributes bounded copies of received ARP replies over one
+**One selected queue distributes bounded copies of received ARP replies over one
 preallocated SPSC ring per other worker, not a shared neighbor database.**
 Each stack learns through its normal Ethernet/ARP receive path.
 There is no private smoltcp cache mutation, permanent neighbor entry, or
@@ -30,9 +30,10 @@ Peer ARP reply
                   +-> ...
 ```
 
-All network ARP must arrive on queue zero. This is a deployment contract, not
+All network ARP must arrive on the producer (queue zero by default, as in the
+diagram above). This is a deployment contract, not
 a universal NIC/RSS guarantee; the library does not install hardware steering.
-Recognizable Ethernet ARP on a nonzero participating queue fails explicitly
+Recognizable Ethernet ARP on a consumer queue fails explicitly
 instead of silently violating the contract. Internal reply copies are allowed
 on those workers. TCP state, UMEM ownership, and descriptors never move between
 workers.
@@ -40,9 +41,12 @@ workers.
 ## Configuration and ownership
 
 - [ArpFanout](../crates/xdp-net/src/arp.rs) creates one endpoint per supplied
-  queue ID with `ArpFanout::new(&queue_ids)`. At least two distinct IDs are
-  required, including queue zero; IDs need not be consecutive and zero need not
-  be the first entry.
+  queue ID with `ArpFanout::with_producer(&queue_ids, producer_id)`. At least two
+  distinct IDs are required, including the producer. `ArpFanout::new` selects
+  queue zero. IDs need not be consecutive or sorted.
+- `XdpApp::arp_queue` selects `ArpQueue::First` (default queue zero for a
+  group), `Last` (highest configured queue ID), or `Index(id)` (explicit ID).
+  A single queue needs no fan-out. Selection does not install steering.
 - Move each endpoint into its owning thread. Attach it using
   `XdpDevice::open_on_queue(...).with_arp_fanout(endpoint)` before constructing
   the smoltcp interface and reactor.
@@ -52,8 +56,8 @@ workers.
 - Every participating device must belong to the same intended interface/service
   identity and use the same local MAC/IP. This is a caller contract, not something
   the channel group validates.
-- Queue zero owns the producer side of each ring and has no reply inbox. Every
-  nonzero queue owns one consumer. A single shared consuming queue would divide
+- The producer owns the sending side of each ring and has no reply inbox. Every
+  other queue owns one consumer. A single shared consuming queue would divide
   replies between workers rather than deliver every reply to every stack.
 - Each endpoint owns local counters. The coordinator passes configuration/control;
   it does not own a shared smoltcp interface or socket-set lock.
@@ -68,27 +72,27 @@ remain in test support.
 ### Packets from the network
 
 1. Reserve the ordinary paired RX/TX tokens from the receiving queue.
-2. Recognize Ethernet ARP and enforce the queue-zero contract before parsing
+2. Recognize Ethernet ARP and enforce the producer contract before parsing
    the ARP payload. Only a structurally valid Ethernet/IPv4 ARP **reply** on
-   queue zero is eligible for copying.
+   the producer is eligible for copying.
 3. Copy the 14-byte Ethernet header and 28-byte ARP body into a fixed owned
    array, discarding Ethernet padding. Preserve the addresses and operation.
-4. Push one copy to each nonzero worker's SPSC ring without waiting or allocating.
+4. Push one copy to each consumer's SPSC ring without waiting or allocating.
 5. Deliver the original token to the receiving stack even when a full inbox
    drops a destination's copy; missing peers or wrong-queue ARP remain errors.
    The original frame returns to its own UMEM pool when its token is dropped.
 
 Recognition is structural, not a declaration that the neighbor mapping is
 acceptable. A structurally valid reply can be copied and then rejected by the
-stack's normal Ethernet destination or ARP checks. On queue zero, non-replies
+stack's normal Ethernet destination or ARP checks. On the producer, non-replies
 and malformed frames are not distributed; they remain on the ordinary local
-receive path. On nonzero queues, Ethernet ARP is an error even if its payload
+receive path. On consumers, Ethernet ARP is an error even if its payload
 is malformed. Other Ethernet protocols retain their normal receive path.
 This mechanism adds no ARP authentication or spoofing protection.
 
-### Copies from queue zero
+### Copies from the producer
 
-Each nonzero worker checks its copy inbox before network RX while its budget allows.
+Each consumer checks its copy inbox before network RX while its budget allows.
 It first checks local TX capacity, then dequeues a copy and pairs it with a
 normal reserved TX token. With no TX capacity, the copy stays queued.
 
@@ -100,11 +104,11 @@ reservation is recycled normally.
 ### Requests, discovery, and expiry
 
 Do not fan out ARP requests: replaying a request on every stack would generate
-duplicate replies. Queue zero handles the request and its ordinary
+duplicate replies. The producer handles the request and its ordinary
 learning/reply behavior. Another worker with a cold or expired cache may issue
 its own normal discovery; distribute the resulting peer reply.
 
-Queue zero must keep polling for discovery and refresh to progress. Other
+The producer must keep polling for discovery and refresh to progress. Other
 workers can continue traffic using valid cached neighbors while it is paused,
 but cold-cache resolution depends on the ARP owner. An unexpected owner exit
 fails the group rather than electing another producer.
@@ -120,9 +124,9 @@ normally rather than revive a stored out-of-band entry.
 
 | Resource | Current bound |
 | --- | --- |
-| Inbox per nonzero worker | 16 replies; none on queue zero |
+| Inbox per consumer | 16 replies; none on the producer |
 | Copied frame | 42 bytes |
-| Copied ingress per nonzero worker's reactor round | At most 8 replies |
+| Copied ingress per consumer's reactor round | At most 8 replies |
 | Total ingress per reactor round | At most 16 packets |
 
 The [reactor](../crates/xdp-net/src/runtime.rs) still advances maintenance,
@@ -147,7 +151,7 @@ busy workers don't register. These coalesced executor wakes are outside the
 ring's lock-free guarantee; the ring retains the data.
 
 A full inbox drops only that destination's copy and increments
-`ArpStats::overflow`. Fan-out continues to other consumers, and queue zero still
+`ArpStats::overflow`. Fan-out continues to other consumers, and the producer still
 processes the original frame. Existing queued copies remain ordered; no retry
 queue, extra allocation, blocking send, or stale-mapping replay is added.
 If a worker misses a required mapping, normal ARP discovery/backoff and TCP
@@ -157,7 +161,7 @@ the enqueue/drop counters expose partial delivery.
 
 A disconnected required destination is still an explicit queue-specific error.
 The producer checks consumer liveness when publishing a reply. A consumer drains
-queued replies before reporting that queue zero has disconnected; abandonment
+queued replies before reporting that the producer has disconnected; abandonment
 is checked before popping, with an acquire fence before the final queue read.
 Worker supervision detects unexpected exits independently of ARP traffic.
 Overflow discards are counted, not fatal or silent. There is no unbounded growth,
@@ -197,7 +201,7 @@ production overload resilience.
 
 `ArpStats` reports successful destination enqueues (`forwarded`), dequeued copies
 (`received`), copies dropped at full inboxes (`overflow`), and disconnection failures
-(`disconnected`), and network ARP on nonzero queues (`unexpected_queue`).
+(`disconnected`), and network ARP on consumer queues (`unexpected_queue`).
 Enqueue/dequeue counts are not counts of accepted neighbor
 updates. They are available through the device and completed-round reactor
 statistics.
@@ -225,7 +229,7 @@ migration, endpoint replacement, dynamic membership, or cache-history replay.
 
 `XdpApp` enforces the same endpoint lifetime without exposing fixture messages.
 Successful callbacks leave their reactors running until every callback finishes
-or the group stops; completing the queue-zero callback does not remove its ARP
+or the group stops; completing the producer callback does not remove its ARP
 owner. Each stopped worker retains its device until all reactors have stopped.
 The runner uses shared completion state rather than a user-visible Drained/
 Release exchange. Callback errors/panics fail the group; requested shutdown
@@ -234,22 +238,10 @@ device and must not stop its reactor independently of the group.
 
 ## Relationship to rust-dpdk-net
 
-Both designs solve cross-queue neighbor discovery and feed ARP packets through
-smoltcp rather than mutating its private neighbor cache. They are not equivalent
-in state management or failure behavior.
-
-| | rust-dpdk-net | This implementation |
-| --- | --- | --- |
-| Producer | Queue 0 updates a shared cache | Queue 0 forwards actual replies |
-| Shared state | Persistent IP-to-MAC map with version counter | N-1 bounded SPSC rings |
-| Ingestion | Construct replies from cached mappings | Preserve actual received reply bytes |
-| Catch-up | Replay a shared-cache snapshot | Process queued replies or perform discovery |
-| Injection pressure | Log and retry without advancing the cache version | Drop/count only the full destination's copy; normal discovery retries |
-
-Comparison is based on rust-dpdk-net revision
-`2e805f485185841c5acb7ad7ce549ff313d108f7`:
-[shared cache](https://github.com/youyuanwu/rust-dpdk-net/blob/2e805f485185841c5acb7ad7ce549ff313d108f7/dpdk-net/src/device/arp_cache.rs)
-and [device ingestion](https://github.com/youyuanwu/rust-dpdk-net/blob/2e805f485185841c5acb7ad7ce549ff313d108f7/dpdk-net/src/device/dpdk_device.rs).
+Like [rust-dpdk-net](https://github.com/youyuanwu/rust-dpdk-net/blob/57b0511ea2ddefdb220987947d4e85e93fe4e582/dpdk-net/src/device/arp.rs),
+XDP selects one producer and forwards actual replies over bounded SPSC rings.
+Both use `arp_queue` and `ArpFanout::with_producer`. Unexpected wire ARP
+remains fatal in XDP; DPDK reports it and processes it locally without fan-out.
 
 ## Observing queue placement
 
@@ -276,7 +268,7 @@ test program or change management-interface steering just to measure placement.
 
 ## Evidence and remaining work
 
-[Unprivileged ARP tests](../crates/xdp-net/src/arp.rs) cover queue-zero membership
+[Unprivileged ARP tests](../crates/xdp-net/src/arp.rs) cover producer membership
 and duplicate validation, ordered reply delivery to multiple consumers,
 unexpected-queue requests/replies, counted overflow and recovery after drain,
 continued delivery to other consumers, consumer loss, and draining after

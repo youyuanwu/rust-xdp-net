@@ -1,4 +1,4 @@
-//! Queue-zero ARP-reply distribution over bounded lock-free SPSC rings.
+//! Single-producer ARP-reply distribution over bounded lock-free SPSC rings.
 
 use std::sync::{
     Arc,
@@ -10,7 +10,19 @@ use anyhow::{Result, bail, ensure};
 use rtrb::{Consumer, Producer, RingBuffer};
 use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetFrame, EthernetProtocol};
 
-/// Maximum pending Ethernet/IPv4 ARP replies per nonzero worker.
+/// RX queue expected to receive wire ARP. Does not configure NIC steering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArpQueue {
+    /// Queue zero in a group, or the only configured queue.
+    #[default]
+    First,
+    /// Highest configured RX queue ID, regardless of worker order.
+    Last,
+    /// Explicit RX queue ID, not a position in the worker list.
+    Index(u32),
+}
+
+/// Maximum pending Ethernet/IPv4 ARP replies per consumer.
 pub const ARP_INBOX_CAPACITY: usize = 16;
 pub(crate) const ARP_FRAME_SIZE: usize = 42;
 
@@ -35,15 +47,16 @@ enum Endpoint {
     Consumer(Consumer<[u8; ARP_FRAME_SIZE]>, Arc<Signal>),
 }
 
-/// Queue zero's reply producers or one other queue's bounded reply consumer.
+/// One queue's reply producers or one other queue's bounded reply consumer.
 ///
 /// All devices must use the same Ethernet/IP identity. Pass each endpoint into
 /// its owning thread and attach it before polling. Network ARP must arrive on
-/// queue zero. Full inboxes drop only that destination's copy and increment
+/// the configured producer. Full inboxes drop only that destination's copy and increment
 /// [`ArpStats::overflow`]. Unexpected-queue ARP and missing required peers are
 /// errors; callers must stop the worker group.
 pub struct ArpFanout {
     queue: u32,
+    producer: u32,
     endpoint: Endpoint,
     stats: ArpStats,
 }
@@ -51,8 +64,16 @@ pub struct ArpFanout {
 impl ArpFanout {
     /// Create endpoints in the supplied order; distinct queue IDs must include zero.
     pub fn new(queues: &[u32]) -> Result<Vec<Self>> {
+        Self::with_producer(queues, 0)
+    }
+
+    /// Create ordered endpoints with one explicit producer, using actual queue IDs.
+    pub fn with_producer(queues: &[u32], producer_id: u32) -> Result<Vec<Self>> {
         ensure!(queues.len() >= 2, "ARP fan-out needs at least two queues");
-        ensure!(queues.contains(&0), "ARP fan-out requires queue 0");
+        let producer = queues
+            .iter()
+            .position(|&q| q == producer_id)
+            .ok_or_else(|| anyhow::anyhow!("ARP fan-out requires queue {producer_id}"))?;
         for (index, queue) in queues.iter().enumerate() {
             ensure!(
                 !queues[..index].contains(queue),
@@ -62,7 +83,7 @@ impl ArpFanout {
         let mut producers = Vec::with_capacity(queues.len() - 1);
         let mut endpoints = Vec::with_capacity(queues.len());
         for &queue in queues {
-            let endpoint = if queue == 0 {
+            let endpoint = if queue == producer_id {
                 Endpoint::Producer(Vec::new())
             } else {
                 let (producer, consumer) = RingBuffer::new(ARP_INBOX_CAPACITY);
@@ -76,15 +97,12 @@ impl ArpFanout {
             };
             endpoints.push(Self {
                 queue,
+                producer: producer_id,
                 endpoint,
                 stats: ArpStats::default(),
             });
         }
-        endpoints
-            .iter_mut()
-            .find(|endpoint| endpoint.queue == 0)
-            .expect("validated queue zero")
-            .endpoint = Endpoint::Producer(producers);
+        endpoints[producer].endpoint = Endpoint::Producer(producers);
         Ok(endpoints)
     }
 
@@ -112,7 +130,11 @@ impl ArpFanout {
         }
         let Endpoint::Producer(peers) = &mut self.endpoint else {
             self.stats.unexpected_queue += 1;
-            bail!("network ARP on queue {}: expected queue 0", self.queue);
+            bail!(
+                "network ARP on queue {}: expected queue {}",
+                self.queue,
+                self.producer
+            );
         };
         let Ok(packet) = ArpPacket::new_checked(frame.payload()) else {
             return Ok(());
@@ -132,7 +154,11 @@ impl ArpFanout {
         for peer in peers {
             if peer.ring.is_abandoned() {
                 self.stats.disconnected += 1;
-                bail!("ARP queue 0 -> queue {}: disconnected", peer.queue);
+                bail!(
+                    "ARP queue {} -> queue {}: disconnected",
+                    self.queue,
+                    peer.queue
+                );
             }
             match peer.ring.push(copy) {
                 Ok(()) => {
@@ -164,7 +190,11 @@ impl ArpFanout {
             }
             Err(rtrb::PopError::Empty) if abandoned => {
                 self.stats.disconnected += 1;
-                bail!("ARP queue {}: queue 0 disconnected", self.queue);
+                bail!(
+                    "ARP queue {}: queue {} disconnected",
+                    self.queue,
+                    self.producer
+                );
             }
             Err(rtrb::PopError::Empty) => Ok(None),
         }
@@ -197,6 +227,27 @@ mod tests {
         }
         .emit(&mut ArpPacket::new_unchecked(frame.payload_mut()));
         bytes
+    }
+
+    #[test]
+    fn nonzero_producer_wakes_queue_zero_and_other_consumers() -> Result<()> {
+        assert!(ArpFanout::with_producer(&[0, 7, 2], 1).is_err());
+        let mut endpoints = ArpFanout::with_producer(&[0, 7, 2], 7)?;
+        endpoints[1].forward(&reply())?;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for i in [0, 2] {
+            assert!(
+                endpoints[i]
+                    .receiver_wake()
+                    .unwrap()
+                    .poll(&mut cx)
+                    .is_ready()
+            );
+            assert_eq!(endpoints[i].receive()?, Some(reply()));
+        }
+        let error = endpoints[0].forward(&reply()).unwrap_err();
+        assert!(error.to_string().contains("expected queue 7"));
+        Ok(())
     }
 
     #[test]

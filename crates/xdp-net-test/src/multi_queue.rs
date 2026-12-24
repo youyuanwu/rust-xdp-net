@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use xdp_net::{MAX_PACKET_SIZE, PacketSocket, RING_SIZE};
+use xdp_net::{MAX_PACKET_SIZE, PacketSocket};
 
 use crate::{
     capture::RawSocket,
@@ -460,7 +460,8 @@ impl PeerTraffic {
 
     /// Send up to the bounded outstanding window; return the cumulative count.
     pub fn send(&mut self, peer: &RawSocket) -> Result<usize> {
-        while self.sent < self.count && self.sent - self.replies.received() < RING_SIZE / 2 {
+        const WINDOW: usize = 8;
+        while self.sent < self.count && self.sent - self.replies.received() < WINDOW {
             let length = self.incoming.write(self.sent, &mut self.packet);
             peer.send(&self.packet[..length])?;
             self.sent += 1;

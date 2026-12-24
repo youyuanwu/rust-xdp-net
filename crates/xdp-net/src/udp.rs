@@ -12,7 +12,7 @@ use smoltcp::{
     socket::udp::{self, RecvError, SendError},
 };
 
-use crate::{MAX_PACKET_SIZE, RING_SIZE, runtime::ReactorHandle};
+use crate::{MAX_PACKET_SIZE, POLL_BATCH, runtime::ReactorHandle};
 
 pub use smoltcp::socket::udp::UdpMetadata;
 
@@ -101,7 +101,7 @@ impl UdpSocket {
     ///
     /// Bind the same nonzero service port on every receiving worker. The
     /// deployment must keep each flow's ingress on one queue and all network
-    /// ARP on queue zero. Reply only from the socket/worker that received the
+    /// ARP on the configured producer. Reply only from the socket/worker that received the
     /// request; arbitrary outbound destinations are not receive-placement safe.
     /// This contract is not enforced by `send_to`, and no steering is installed.
     /// TCP RSS settings do not establish UDP placement. Ordinary [`Self::bind`]
@@ -373,7 +373,7 @@ impl UdpSocket {
         let mut shared = self.reactor.shared.borrow_mut();
         shared.check()?;
         let socket = shared.sockets.get_mut::<udp::Socket>(self.handle()?);
-        for _ in 0..RING_SIZE {
+        for _ in 0..POLL_BATCH {
             let (data, metadata) = socket.recv().map_err(|error| match error {
                 RecvError::Exhausted => {
                     io::Error::new(io::ErrorKind::WouldBlock, "UDP RX buffer is empty")
@@ -804,7 +804,7 @@ mod tests {
             &network.reactor,
             peer.local_addr().unwrap(),
             UdpOptions {
-                rx_packets: RING_SIZE + 2,
+                rx_packets: POLL_BATCH + 2,
                 rx_bytes: 128,
                 ..SMALL
             },
@@ -837,7 +837,7 @@ mod tests {
             .shared
             .borrow_mut()
             .remove_socket(foreign_ip);
-        for _ in 0..RING_SIZE {
+        for _ in 0..POLL_BATCH {
             foreign.try_send_to(b"x", local).unwrap();
             network.tick();
         }

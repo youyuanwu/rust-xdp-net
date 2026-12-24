@@ -8,7 +8,7 @@ use the same typed hashing/registry implementation with a separate UDP policy;
 ordinary multi-queue UDP binds remain guarded.
 
 See [MultiQueue.md](MultiQueue.md) for worker/queue ownership and the remaining
-multi-queue acceptance gates, and [ARP.md](ARP.md) for queue-zero ARP delivery.
+multi-queue acceptance gates, and [ARP.md](ARP.md) for ARP producer selection.
 
 ## Why port ownership is not enough
 
@@ -56,7 +56,7 @@ let rss = xdp_net::tcp::RssConfig::query("dedicated0")?;
 let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse()?)
     .queues([0, 1])
     .mode(XdpMode::Native)
-    .rss(rss);
+    .tcp_active_open_rss(rss);
 // app.run(...) uses the existing TcpStream::connect API on each worker.
 ```
 
@@ -80,7 +80,7 @@ remain unassigned to the kernel. This policy installs no NIC settings, steering
 rules, routes, or gateway. Configure an optional userspace default gateway
 separately with `XdpApp::gateway`; see [gateway routing](Reference.md#gateway-routing).
 For routed traffic, hash the remote TCP/IP endpoints, not the gateway address.
-ARP for the gateway must still enter queue zero.
+ARP for the gateway must still enter the selected ARP queue (default zero).
 Existing single-queue `connect` behavior remains unchanged without RSS opt-in.
 
 ## Port ownership and lifecycle
@@ -172,7 +172,7 @@ Rechecking before connects is not ongoing monitoring or an atomic lock against
 external reconfiguration, and does not migrate existing connections.
 A successful query is not physical placement verification: validate actual
 SYN-ACK/data delivery against an independent peer before deployment.
-ARP queue-zero delivery remains a separate prerequisite.
+ARP placement on the selected producer remains a separate prerequisite.
 
 Unsupported multi-queue placement returns an explicit error. The default
 active-open guard remains; explicit RSS policy configuration enables the
@@ -183,7 +183,7 @@ implemented selection path. Do not silently downgrade to unverified placement.
 ```rust
 let udp_rss = xdp_net::udp::RssConfig::query("dedicated0")?;
 let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse()?)
-    .queues([0, 1]).mode(XdpMode::Native).udp_rss(udp_rss);
+    .queues([0, 1]).mode(XdpMode::Native).udp_client_rss(udp_rss);
 // Inside the callback; UDP association has no handshake and sends no packet:
 let mut socket = xdp_net::udp::UdpSocket::connect(
     &worker.reactor, remote, xdp_net::udp::UdpOptions::default(),
@@ -335,4 +335,4 @@ copying F-Stack's modulo calculation alone would not establish that.
 - [Linux AF_XDP and XSKMAP](https://docs.kernel.org/networking/af_xdp.html#xskmap-bpf-map-type-xskmap)
 - [tc skbedit queue mapping](https://man7.org/linux/man-pages/man8/tc-skbedit.8.html)
 - [Worker and multi-queue design](MultiQueue.md)
-- [Queue-zero ARP design](ARP.md)
+- [Single-producer ARP design](ARP.md)

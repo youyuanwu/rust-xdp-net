@@ -214,7 +214,7 @@ does not itself implement address-conflict recovery or authenticate neighbors.
 Do not change global ARP sysctls as an implicit workaround.
 
 The existing multi-queue ARP implementation requires **all application network
-ARP on queue zero** and fans out bounded copies of replies. It does not make
+ARP on one configured queue** and fans out bounded copies of replies. It does not make
 arbitrary hardware ARP placement safe. If the deployment cannot satisfy that
 contract, either:
 
@@ -491,9 +491,9 @@ memory, drops/retransmissions, and management-traffic interference.
 Keep native copy mode distinct from any future verified zero-copy mode.
 Pin queue workers and use NUMA-local memory where appropriate. Polling versus
 wakeups is a measured tradeoff, not a prerequisite to OS coexistence.
-Current 32-frame pools, 16-entry rings, and native socket bounds are correctness
-bounds, not production-scale tuning. Do not change them merely to complete the
-first functional gate.
+The 32-frame pools and 16-entry rings in the pressure fixture are correctness
+bounds, not production-scale tuning. See [queue sizing](Reference.md#queue-sizing-and-statistics)
+for the application defaults.
 Veth/NAT tests establish correctness, not physical-NIC performance.
 
 ## Implementation sequence

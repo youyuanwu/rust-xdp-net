@@ -19,6 +19,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const INSTALLED: &str = "/usr/local/libexec/xdp-net-tests/current/xtask";
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
@@ -52,6 +54,41 @@ fn nextest() -> Result<PathBuf> {
 
 fn run() -> Result<u8> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("run-installed" | "--snapshot")
+    ) {
+        let filter = snapshot_filter(&args[1..])?;
+        if args[0] == "run-installed" {
+            let status = Command::new("sudo")
+                .args(["-A", INSTALLED, "--snapshot"])
+                .args(&args[1..])
+                .status()?;
+            return Ok(status.code().unwrap_or(1) as u8);
+        }
+        ensure!(
+            Uid::effective().is_root(),
+            "the installed snapshot requires sudo"
+        );
+        // Resolve the approved generation once, even if an administrator
+        // selects a new one while the tests are running.
+        let exe = env::current_exe()?;
+        let dir = exe.parent().context("missing snapshot directory")?;
+        let mut command = Command::new("/usr/bin/timeout");
+        command
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("HOME", dir)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null());
+        return execute(
+            command,
+            &dir.join("cargo-nextest"),
+            &dir.join("network-tests.tar.zst"),
+            dir,
+            &filter,
+        );
+    }
     if args.first().is_some_and(|arg| arg == "--execute") {
         ensure!(
             args.len() == 5 && Uid::effective().is_root(),
@@ -68,6 +105,7 @@ fn run() -> Result<u8> {
             );
             ensure!(args.len() == 1, "archive takes no additional options");
             let nextest = nextest()?;
+            fs::create_dir_all(archive.parent().expect("archive has a parent"))?;
             let status = Command::new(nextest)
                 .current_dir(root())
                 .args([
@@ -116,32 +154,57 @@ fn run() -> Result<u8> {
                     .status()?;
                 return Ok(status.code().unwrap_or(1) as u8);
             }
-            let interrupted = interruption_flag()?;
-            let mut command = if Uid::effective().is_root() {
+            let command = if Uid::effective().is_root() {
                 Command::new("timeout")
             } else {
                 let mut command = Command::new("sudo");
                 command.args(["-A", "timeout"]);
                 command
             };
-            let mut child = command
-                .args(["--signal=TERM", "--kill-after=45s", "180s"])
-                .arg(env::current_exe()?)
-                .arg("--execute")
-                .arg(nextest)
-                .arg(archive)
-                .arg(root())
-                .arg(filter)
-                .spawn()?;
-            wait(&mut child, &interrupted)
+            execute(command, &nextest, &archive, root(), filter)
         }
         _ => {
             println!(
-                "Build: cargo run -p xtask -- archive\nRun:   cargo run -p xtask -- run ['test(async_tcp::)'] [--list]"
+                "Build: cargo run -p xtask -- archive\nRun:   cargo run -p xtask -- run ['test(async_tcp::)'] [--list]\nApproved snapshot: xtask run-installed [test_name]"
             );
             Ok(0)
         }
     }
+}
+
+fn snapshot_filter(args: &[String]) -> Result<String> {
+    match args {
+        [] => Ok("all()".to_owned()),
+        [name]
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':')) =>
+        {
+            Ok(format!("test({name})"))
+        }
+        _ => anyhow::bail!("run-installed accepts only one test name or module prefix, e.g. arp::"),
+    }
+}
+
+fn execute(
+    mut command: Command,
+    nextest: &Path,
+    archive: &Path,
+    workspace: &Path,
+    filter: &str,
+) -> Result<u8> {
+    let interrupted = interruption_flag()?;
+    let mut child = command
+        .args(["--signal=TERM", "--kill-after=45s", "180s"])
+        .arg(env::current_exe()?)
+        .arg("--execute")
+        .arg(nextest)
+        .arg(archive)
+        .arg(workspace)
+        .arg(filter)
+        .spawn()?;
+    wait(&mut child, &interrupted)
 }
 
 fn interruption_flag() -> Result<Arc<AtomicBool>> {
@@ -250,4 +313,14 @@ fn cleanup_namespaces(prefix: &str) -> Result<Vec<String>> {
         }
     }
     Ok(leftovers)
+}
+
+#[test]
+fn snapshot_accepts_names_but_not_paths_options_or_filter_expressions() {
+    assert_eq!(snapshot_filter(&[]).unwrap(), "all()");
+    assert_eq!(snapshot_filter(&["arp::".into()]).unwrap(), "test(arp::)");
+    for invalid in ["", "../other", "--execute", "x) | all(", "test foo"] {
+        assert!(snapshot_filter(&[invalid.into()]).is_err());
+    }
+    assert!(snapshot_filter(&["arp".into(), "other".into()]).is_err());
 }

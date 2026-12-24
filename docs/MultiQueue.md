@@ -133,7 +133,7 @@ port. It reuses the existing interface, bounded socket buffers, reactor, ARP
 sharing, gateway routing, and fail-stop group lifecycle.
 
 The deployment must keep each UDP flow on its owning queue and steer all ARP to
-queue zero. Every selected receive queue needs a bound server. Replies must use
+the selected producer. Every selected receive queue needs a bound server. Replies must use
 the socket/worker that received the request; DPDK-style `send_to` does not enforce
 this contract with a token. Arbitrary outbound destinations can return to a
 different worker, so server opt-in is not an RSS-aware client policy.
@@ -145,7 +145,7 @@ placement remain separate validation; TCP RSS parameters are insufficient.
 
 `UdpSocket::connect` synchronously associates one peer without a handshake.
 On ARP-sharing workers it requires a distinct `udp::RssConfig` through
-`XdpApp::udp_rss` or `Reactor::with_udp_rss`. TCP and UDP reuse the same generic
+`XdpApp::udp_client_rss` or `Reactor::with_udp_rss`. TCP and UDP reuse the same generic
 RSS/port allocation implementation, with separate policy and registry types.
 The UDP query/recheck reads IPv4 UDP fields; source address selection and a
 shared exclusive UDP lease precede any datagram enqueue.
@@ -214,7 +214,7 @@ handle; do not introduce a new workspace crate for it.
 | AF_XDP rings, UMEM, descriptors, RX/TX pools | One queue worker |
 | smoltcp interface, socket set, reactor, listeners, streams | The same worker |
 | A TCP connection's protocol state and application future | Its owning worker |
-| Bounded copies of ARP replies | Queue-zero-owned SPSC producer per nonzero worker |
+| Bounded copies of ARP replies | Selected producer owns one SPSC ring per other worker |
 | Lifecycle messages | Explicit control channels, outside the lock-free transport claim |
 
 Pass only thread-safe configuration and control endpoints into worker threads.
@@ -246,9 +246,10 @@ Implemented API:
   `XdpMode::Native`; both force AF_XDP copy mode. Native mode never falls back
   to generic. Existing attachments in the opposite mode are rejected, and
   the requested mode is verified through the kernel XDP query API.
-- `ArpFanout::new(&queue_ids)` creates one bounded endpoint per distinct queue.
-  At least two queues, including queue zero, are required. Queue zero owns
-  N-1 lock-free SPSC producers and each nonzero worker owns one consumer.
+- `ArpFanout::with_producer(&queue_ids, id)` creates one bounded endpoint per distinct queue.
+  At least two queues, including the producer, are required. The selected queue owns
+  N-1 lock-free SPSC producers and each other worker owns one consumer.
+  `ArpFanout::new(&queue_ids)` retains queue zero as the default.
   Move each endpoint into its owner and attach it with
   `XdpDevice::with_arp_fanout(endpoint)` before constructing the interface/reactor.
   Queue mismatch or replacing an attached endpoint is an error.
@@ -363,18 +364,18 @@ See the dedicated [ARP design](ARP.md) for receive-path details, resource bounds
 failure/lifecycle behavior, and the comparison with rust-dpdk-net.
 
 All workers use the same local MAC/IP identity, but smoltcp neighbor caches are
-independent. The deployment contract requires all network ARP on RX queue zero;
-this is not a universal NIC/RSS guarantee. ARP on a nonzero participating queue
+independent. The deployment contract requires all network ARP on one selected
+RX queue (zero by default); this is not a universal NIC/RSS guarantee. ARP on a consumer
 fails explicitly. Neither assuming delivery to every worker nor prepopulating
 permanent neighbor entries is valid.
 
 The implemented prototype uses bounded ARP-reply fan-out:
 
-1. Process an incoming ARP request only on queue zero. Its local
+1. Process an incoming ARP request only on the producer. Its local
    stack learns the sender and generates the normal reply.
 2. Each worker may perform normal ARP discovery when its own cache needs it.
-   The peer's ARP reply must arrive on queue zero.
-3. Deliver that reply to queue zero's stack and send owned, bounded-size
+   The peer's ARP reply must arrive on the producer.
+3. Deliver that reply to the producer's stack and send owned, bounded-size
    copies through one preallocated SPSC ring per other worker.
 4. Feed copied replies through each stack's normal Ethernet/ARP receive path,
    retaining smoltcp validation and cache expiry. Mark internal copies so they
@@ -388,8 +389,8 @@ cache state. Unit tests establish normal reply ingestion, destination-MAC
 validation, expiry, and re-learning using controlled stack time.
 
 The [ARP endpoints](../crates/xdp-net/src/arp.rs) use `rtrb` lock-free/wait-free
-push/pop operations with 16 fixed 42-byte Ethernet/IPv4 replies per nonzero
-worker's ring. Queue zero has no copy inbox. Only
+push/pop operations with 16 fixed 42-byte Ethernet/IPv4 replies per consumer's
+ring. The producer has no copy inbox. Only
 well-formed ARP replies are copied; other packets remain on the ordinary
 receive path. Copied replies use a distinct device RX token and are never
 passed back to the fan-out path. Each reactor round can consume at most eight
@@ -405,7 +406,7 @@ No waiting on another worker while holding packet tokens or stack borrows.
 Return the original RX frame to its own pool after copying.
 
 Full reply rings drop/count only that destination's copy and continue fan-out
-and queue-zero processing. A worker missing a reply uses normal discovery retries
+and producer processing. A worker missing a reply uses normal discovery retries
 after pressure subsides; there is no unbounded queue or cache-history fallback.
 Disconnected required peers and unexpected-queue ARP still fail the service group
 with queue-specific diagnostics. Record overflow, unexpected-queue, and fan-out

@@ -89,8 +89,11 @@ See the [TCP client](crates/xdp-net/README.md#tcp-client) and the
 
 - AF_XDP uses copy mode. Busy polling is the default; the runner also supports
   [interrupt and adaptive polling](docs/Reference.md#worker-polling).
+- [Queue sizing](docs/Reference.md#queue-sizing-and-statistics) defaults to 256
+  descriptors per ring and separate pools of 512 RX and 512 TX frames per queue.
 - Multi-queue TCP/UDP requires stable receive steering and all network ARP on
-  queue zero. HTTP/gRPC acceptance currently covers single-queue operation.
+  one configured producer (queue zero by default). HTTP/gRPC acceptance currently
+  covers single-queue operation.
 - Veth tests do not establish physical-NIC RSS, zero-copy, or production performance.
 - Drain HTTP/gRPC before returning worker callbacks; XdpApp shutdown cancels work.
 
@@ -106,6 +109,8 @@ target/debug/xtask run
 
 Networking tests require cargo-nextest and namespace/veth tools. The runner
 requests sudo only for execution, not compilation, and uses disposable interfaces.
+For repeated runs of an approved build without repeated password prompts, see
+the optional [machine-wide snapshot](docs/Reference.md#machine-wide-test-snapshot).
 See [test setup and filtering](docs/Reference.md#build-once-run-the-archive),
 [coverage](docs/Reference.md#what-the-tests-verify), and
 [CI](.github/workflows/ci.yml).

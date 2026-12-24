@@ -193,8 +193,8 @@ two-worker active opens, gateway ARP/Ethernet delivery, exact 1 MiB transfers,
 and cleanup. A configured default route does not replace directly connected
 delivery or the RSS deployment contract. See [gateway routing](Reference.md#gateway-routing).
 
-ARP sharing now requires queue-zero ingress and uses one preallocated lock-free
-SPSC ring per nonzero worker, rather than a channel mesh. Unexpected-queue ARP
+ARP sharing requires one selected producer (default queue zero) and one preallocated
+lock-free SPSC ring per other worker, rather than a channel mesh. Unexpected-queue ARP
 fails the group; ordinary copied replies still use smoltcp validation/expiry.
 This guarantee covers ARP transport, not lifecycle/control channels or the
 executor/kernel. See the [ARP design](ARP.md).
@@ -270,7 +270,7 @@ be established before calling this TCP scaling.
 
 - Optional `XdpApp` in `xdp-net` manages queue-local stacks and Tokio runtimes,
   passing `WorkerContext` to a user-supplied async factory. The factory can run
-  servers, clients, or both; its future remains thread-local. Queue-zero ARP
+  servers, clients, or both; its future remains thread-local. The ARP producer's
   lifetime is independent of when its application returns. Once all callbacks
   return, remaining sockets are aborted and local tasks cancelled before TX
   recovery. Requested shutdown also cancels unfinished callbacks. Callbacks
@@ -438,7 +438,7 @@ the next round checks again before any further wait. Kernel kicks via
 `XDP_USE_NEED_WAKEUP` are independent of this registration. TX writability
 does not guarantee completion, so workers keep polling with outstanding TX
 or buffered RX. A per-worker atomic flag and `AtomicWaker` retain a pending
-notification across races with application I/O, shutdown, and queue-zero ARP
+notification across races with application I/O, shutdown, and ARP
 forwarding. ARP endpoints share this signal directly, including when no
 application runner is used. Bridge failure notification remains a separate
 Tokio broadcast because several relays may be waiting at once.
@@ -684,7 +684,7 @@ opt in through `UdpSocket::bind_server` on every worker, retaining a documented
 stable-steering/reply-ownership contract rather than a reply token. Two-worker
 on-link/routed delivery and receive-pressure isolation now pass; see
 [MultiQueue.md](MultiQueue.md#opt-in-udp-service-contract).
-Fixed-peer clients separately use `UdpSocket::connect` with `XdpApp::udp_rss`;
+Fixed-peer clients separately use `UdpSocket::connect` with `XdpApp::udp_client_rss`;
 the TCP/UDP policies and registries share implementation but remain distinct
 types. On-link/routed eight-client tests match independent reverse rules and
 Linux endpoints, while exact peer filtering preserves bounded receive work.

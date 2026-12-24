@@ -20,9 +20,9 @@ use smoltcp::{
 use tokio::{sync::watch, task::LocalSet};
 
 use crate::{
-    POOL_SIZE, PollMode, TokioRuntime, XdpDevice, XdpMode,
+    ArpQueue, PollMode, QueueConfig, TokioRuntime, XdpDevice, XdpMode, XdpStatistics,
     arp::ArpFanout,
-    runtime::{NetworkPoller, Reactor, ReactorHandle},
+    runtime::{NetworkPoller, Reactor, ReactorHandle, ReactorStats},
     tcp::{PortRegistry, RssConfig},
     udp::{PortRegistry as UdpPortRegistry, RssConfig as UdpRssConfig},
 };
@@ -99,16 +99,27 @@ pub struct WorkerContext {
     pub shutdown: ShutdownHandle,
 }
 
+/// Final queue snapshot, captured after TX reclamation and before closing the socket.
+#[derive(Clone, Copy, Debug)]
+pub struct QueueStats {
+    pub queue_id: u32,
+    pub config: QueueConfig,
+    pub reactor: ReactorStats,
+    pub kernel: XdpStatistics,
+}
+
 /// Configures a dedicated interface and runs one application callback per queue.
 ///
 /// Defaults to queue zero, generic XDP, and AF_XDP copy mode. Multiple queues
-/// require queue zero and all network ARP on that queue. Stable ingress steering
+/// require all network ARP on the selected producer. Stable ingress steering
 /// is a deployment prerequisite; this runner configures neither RSS nor TC.
 pub struct XdpApp {
     interface: String,
     address: Ipv4Cidr,
     gateway: Option<Ipv4Address>,
     queues: Vec<u32>,
+    config: QueueConfig,
+    arp_queue: ArpQueue,
     mode: XdpMode,
     poll_mode: PollMode,
     shutdown: ShutdownHandle,
@@ -123,6 +134,8 @@ impl XdpApp {
             address,
             gateway: None,
             queues: vec![0],
+            config: QueueConfig::default(),
+            arp_queue: ArpQueue::First,
             mode: XdpMode::Generic,
             poll_mode: PollMode::Busy,
             shutdown: ShutdownHandle::default(),
@@ -133,6 +146,28 @@ impl XdpApp {
 
     pub fn queues(mut self, queues: impl IntoIterator<Item = u32>) -> Self {
         self.queues = queues.into_iter().collect();
+        self
+    }
+
+    /// Set RX/fill and TX/completion ring sizes (default 256 each).
+    /// Both must be nonzero powers of two. Does not change the polling budget.
+    pub fn descriptors(mut self, rx: u16, tx: u16) -> Self {
+        self.config.rx_descriptors = rx;
+        self.config.tx_descriptors = tx;
+        self
+    }
+
+    /// Set separate RX and TX frame counts per worker (default 512 each).
+    /// Each count must cover at least its corresponding descriptor ring.
+    pub fn frames_per_queue(mut self, rx: u32, tx: u32) -> Self {
+        self.config.rx_frames = rx;
+        self.config.tx_frames = tx;
+        self
+    }
+
+    /// Select the sole wire ARP producer. Does not program NIC steering.
+    pub fn arp_queue(mut self, queue: ArpQueue) -> Self {
+        self.arp_queue = queue;
         self
     }
 
@@ -165,9 +200,14 @@ impl XdpApp {
     ///
     /// Prefer `RssConfig::query` on a dedicated NIC. All table queues must have a
     /// worker; no NIC settings are changed. Defaults retain the active-open guard.
-    pub fn rss(mut self, rss: RssConfig) -> Self {
+    pub fn tcp_active_open_rss(mut self, rss: RssConfig) -> Self {
         self.rss = Some(rss);
         self
+    }
+
+    /// Compatibility alias for [`Self::tcp_active_open_rss`].
+    pub fn rss(self, rss: RssConfig) -> Self {
+        self.tcp_active_open_rss(rss)
     }
 
     /// Enable fixed-peer UDP clients using a protocol-specific UDP RSS policy.
@@ -179,18 +219,30 @@ impl XdpApp {
     /// ```compile_fail
     /// use xdp_net::{XdpApp, tcp::RssConfig};
     /// let tcp = RssConfig::from_verified_parameters(vec![0; 16], vec![0]).unwrap();
-    /// let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse().unwrap()).udp_rss(tcp);
+    /// let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse().unwrap()).udp_client_rss(tcp);
     /// ```
-    pub fn udp_rss(mut self, rss: UdpRssConfig) -> Self {
+    pub fn udp_client_rss(mut self, rss: UdpRssConfig) -> Self {
         self.udp_rss = Some(rss);
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Compatibility alias for [`Self::udp_client_rss`].
+    pub fn udp_rss(self, rss: UdpRssConfig) -> Self {
+        self.udp_client_rss(rss)
+    }
+
+    fn validate(&self) -> Result<u32> {
+        self.config.validate()?;
         ensure!(!self.queues.is_empty(), "at least one queue is required");
+        let producer = match self.arp_queue {
+            ArpQueue::First if self.queues.len() == 1 => self.queues[0],
+            ArpQueue::First => 0,
+            ArpQueue::Last => *self.queues.iter().max().expect("nonempty queue list"),
+            ArpQueue::Index(id) => id,
+        };
         ensure!(
-            self.queues.len() == 1 || self.queues.contains(&0),
-            "multiple queues require queue 0"
+            self.queues.contains(&producer),
+            "ARP settings require queue {producer}"
         );
         for (index, queue) in self.queues.iter().enumerate() {
             ensure!(
@@ -235,7 +287,7 @@ impl XdpApp {
                 "gateway must not be the subnet network or broadcast address"
             );
         }
-        Ok(())
+        Ok(producer)
     }
 
     /// Block until every callback finishes, a shutdown is requested, or a worker fails.
@@ -246,7 +298,7 @@ impl XdpApp {
     /// readiness remains the application's responsibility.
     ///
     /// A successful callback does not stop its reactor until group shutdown, so
-    /// queue zero can continue serving ARP. Errors/panics stop the entire group
+    /// the producer can continue serving ARP. Errors/panics stop the entire group
     /// and are returned with queue context. When all callbacks finish normally,
     /// remaining sockets are aborted and local tasks cancelled before TX is drained.
     /// Callbacks must await application work they want to finish before returning.
@@ -268,7 +320,17 @@ impl XdpApp {
         F: Fn(WorkerContext) -> Fut + Send + Sync,
         Fut: Future<Output = Result<()>>,
     {
-        self.validate()?;
+        self.run_with_stats(factory).map(drop)
+    }
+
+    /// Like [`Self::run`], returning final counters in configured queue order.
+    /// Kernel statistics are queried only during shutdown, not on every poll.
+    pub fn run_with_stats<F, Fut>(self, factory: F) -> Result<Vec<QueueStats>>
+    where
+        F: Fn(WorkerContext) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<()>>,
+    {
+        let producer = self.validate()?;
         ensure!(
             !self.shutdown.is_requested(),
             "shutdown was requested before startup"
@@ -276,7 +338,7 @@ impl XdpApp {
         let mac = interface_mac(&self.interface)?;
         ensure!(mac.is_unicast(), "interface MAC must be unicast");
         let fanouts = if self.queues.len() > 1 {
-            ArpFanout::new(&self.queues)?
+            ArpFanout::with_producer(&self.queues, producer)?
                 .into_iter()
                 .map(Some)
                 .collect()
@@ -322,9 +384,11 @@ impl XdpApp {
                 errors.push(format!("startup: {error:#}"));
                 self.shutdown.fail();
             }
+            let mut stats = Vec::with_capacity(workers.len());
             for (queue, worker) in workers {
-                if let Err(error) = worker.join().map_err(panic_error).and_then(|result| result) {
-                    errors.push(format!("queue {queue}: {error:#}"));
+                match worker.join().map_err(panic_error).and_then(|result| result) {
+                    Ok(snapshot) => stats.push(snapshot),
+                    Err(error) => errors.push(format!("queue {queue}: {error:#}")),
                 }
             }
             ensure!(
@@ -332,7 +396,7 @@ impl XdpApp {
                 "XDP application failed: {}",
                 errors.join("; ")
             );
-            Ok(())
+            Ok(stats)
         })
     }
 }
@@ -399,7 +463,7 @@ fn worker<F, Fut>(
     ready: SyncSender<()>,
     resources: &WorkerResources,
     factory: &F,
-) -> Result<()>
+) -> Result<QueueStats>
 where
     F: Fn(WorkerContext) -> Fut,
     Fut: Future<Output = Result<()>>,
@@ -469,7 +533,7 @@ fn prepare_reactor(
     fanout: Option<ArpFanout>,
     resources: &WorkerResources,
 ) -> Result<Reactor> {
-    let mut device = XdpDevice::open_on_queue(&app.interface, queue, app.mode)?;
+    let mut device = XdpDevice::open_with_config(&app.interface, queue, app.mode, app.config)?;
     if let Some(fanout) = fanout {
         device = device.with_arp_fanout(fanout)?;
     }
@@ -543,8 +607,9 @@ async fn drain_and_validate(
     device: &mut XdpDevice,
     handle: &ReactorHandle,
     queue: u32,
-) -> Result<()> {
-    while device.packet_socket().frame_counts().tx_free != POOL_SIZE {
+) -> Result<QueueStats> {
+    let config = device.packet_socket().config();
+    while device.packet_socket().frame_counts().tx_free != config.tx_frames as usize {
         device.progress().context("worker TX recovery")?;
         crate::runtime::yield_now().await;
     }
@@ -556,12 +621,13 @@ async fn drain_and_validate(
     let socket = device.packet_socket();
     let frames = socket.frame_counts();
     ensure!(
-        frames.tx_free == POOL_SIZE
+        frames == socket.pool.audit_counts()
+            && frames.tx_free == config.tx_frames as usize
             && frames.tx_reserved == 0
             && frames.tx_pending == 0
             && frames.tx_in_flight == 0
             && frames.rx_borrowed == 0
-            && frames.rx_refill + frames.rx_kernel + frames.rx_ready == POOL_SIZE,
+            && frames.rx_refill + frames.rx_kernel + frames.rx_ready == config.rx_frames as usize,
         "queue {queue} incomplete frame ownership recovery: {frames:?}"
     );
     let counters = socket.counters();
@@ -575,22 +641,75 @@ async fn drain_and_validate(
         kernel.rx_invalid_descs() == 0 && kernel.tx_invalid_descs() == 0,
         "queue {queue} invalid descriptors: {kernel:?}"
     );
-    Ok(())
+    Ok(QueueStats {
+        queue_id: queue,
+        config,
+        reactor: handle.statistics(),
+        kernel,
+    })
 }
 
-fn combine_worker_results(primary: Result<()>, secondary: Result<()>) -> Result<()> {
+fn combine_worker_results<T>(primary: Result<()>, secondary: Result<T>) -> Result<T> {
     match (primary, secondary) {
         (Err(primary), Err(secondary)) => {
             Err(primary.context(format!("worker also failed: {secondary:#}")))
         }
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(_)) => Err(error),
+        (Ok(()), result) => result,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_invalid_queue_resources_before_interface_lookup() {
+        for (rx, tx, rx_frames, tx_frames, expected) in [
+            (0, 16, 32, 32, "RX descriptors"),
+            (16, 24, 32, 32, "TX descriptors"),
+            (64, 16, 63, 32, "RX frames"),
+            (16, 64, 32, 63, "TX frames"),
+            (16, 16, u32::MAX, 32, "frame count overflow"),
+        ] {
+            let error = XdpApp::new("nonexistent", "192.0.2.2/24".parse().unwrap())
+                .descriptors(rx, tx)
+                .frames_per_queue(rx_frames, tx_frames)
+                .run(|_| async { Ok(()) })
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn arp_uses_queue_ids_not_worker_positions() {
+        let app = || XdpApp::new("nonexistent", "192.0.2.2/24".parse().unwrap());
+        assert_eq!(app().queues([5]).validate().unwrap(), 5);
+        assert_eq!(app().queues([7, 0, 3]).validate().unwrap(), 0);
+        assert_eq!(
+            app()
+                .queues([7, 0, 3])
+                .arp_queue(ArpQueue::Last)
+                .validate()
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            app()
+                .queues([7, 3])
+                .arp_queue(ArpQueue::Index(3))
+                .validate()
+                .unwrap(),
+            3
+        );
+        assert!(
+            app()
+                .queues([7, 0, 3])
+                .arp_queue(ArpQueue::Index(1))
+                .validate()
+                .is_err()
+        );
+    }
 
     #[test]
     fn invalid_queue_selection_fails_before_interface_lookup() {
