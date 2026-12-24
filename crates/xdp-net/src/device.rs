@@ -5,7 +5,7 @@ use smoltcp::{
 };
 
 use crate::{
-    MAX_PACKET_SIZE, POOL_SIZE, PacketSocket, RING_SIZE, ReceivedFrame, TransmitFrame, XdpMode,
+    MAX_PACKET_SIZE, POLL_BATCH, PacketSocket, QueueConfig, ReceivedFrame, TransmitFrame, XdpMode,
     arp::{ARP_FRAME_SIZE, ArpFanout, ArpStats},
 };
 
@@ -31,8 +31,18 @@ impl XdpDevice {
 
     /// Open an explicit queue and XDP mode on a dedicated interface, in copy mode.
     pub fn open_on_queue(interface: &str, queue_id: u32, mode: XdpMode) -> Result<Self> {
+        Self::open_with_config(interface, queue_id, mode, QueueConfig::default())
+    }
+
+    /// Open a dedicated queue with explicit descriptor counts and frame pools.
+    pub fn open_with_config(
+        interface: &str,
+        queue_id: u32,
+        mode: XdpMode,
+        config: QueueConfig,
+    ) -> Result<Self> {
         Ok(Self {
-            socket: PacketSocket::open_on_queue(interface, queue_id, mode)?,
+            socket: PacketSocket::open_with_config(interface, queue_id, mode, config)?,
             queue_id,
             error: None,
             fanout: None,
@@ -111,7 +121,7 @@ impl Device for XdpDevice {
         #[cfg(not(feature = "test-util"))]
         let copies_paused = false;
         if !copies_paused
-            && self.copied_this_round < RING_SIZE / 2
+            && self.copied_this_round < POLL_BATCH / 2
             && let Some(fanout) = &mut self.fanout
         {
             // Reserve TX first, preserving the same paired-token backpressure as RX.
@@ -169,7 +179,7 @@ impl Device for XdpDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = MAX_PACKET_SIZE;
-        caps.max_burst_size = Some(POOL_SIZE);
+        caps.max_burst_size = Some(self.socket.config().tx_frames as usize);
         caps
     }
 }

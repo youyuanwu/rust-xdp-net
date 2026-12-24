@@ -5,18 +5,26 @@ use std::{
 
 use super::packet::{self, Pattern, Verifier};
 use anyhow::{Context, Result, ensure};
-use xdp_net::{MAX_PACKET_SIZE, POOL_SIZE, PacketSocket, RING_SIZE};
+use xdp_net::{MAX_PACKET_SIZE, PacketSocket, QueueConfig, XdpMode};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const STRESS_PACKETS: usize = 10_000;
+const RING_SIZE: usize = 16;
+const POOL_SIZE: usize = 32;
 const WINDOW: usize = RING_SIZE / 2;
 
 /// Verify raw AF_XDP backpressure and exact duplex traffic on a dedicated veth pair.
 pub fn run(left_name: &str, right_name: &str) -> Result<()> {
     ensure!(left_name != right_name, "TX and RX interfaces must differ");
 
-    let mut left = PacketSocket::open(left_name)?;
-    let mut right = PacketSocket::open(right_name)?;
+    let config = QueueConfig {
+        rx_descriptors: RING_SIZE as u16,
+        tx_descriptors: RING_SIZE as u16,
+        rx_frames: POOL_SIZE as u32,
+        tx_frames: POOL_SIZE as u32,
+    };
+    let mut left = PacketSocket::open_with_config(left_name, 0, XdpMode::Generic, config)?;
+    let mut right = PacketSocket::open_with_config(right_name, 0, XdpMode::Generic, config)?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock precedes UNIX epoch")?
@@ -208,11 +216,12 @@ fn drain(socket: &mut PacketSocket, verifier: &mut Verifier) -> Result<()> {
 
 pub(crate) fn check_ownership(socket: &PacketSocket) -> Result<()> {
     let counts = socket.frame_counts();
+    let config = socket.config();
     ensure!(
-        counts.tx_free == POOL_SIZE
+        counts.tx_free == config.tx_frames as usize
             && counts.tx_pending == 0
             && counts.tx_in_flight == 0
-            && counts.rx_refill + counts.rx_kernel == POOL_SIZE
+            && counts.rx_refill + counts.rx_kernel == config.rx_frames as usize
             && counts.rx_ready == 0
             && counts.rx_borrowed == 0,
         "frame ownership was not recovered: {counts:?}"

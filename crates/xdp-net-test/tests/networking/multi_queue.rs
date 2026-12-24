@@ -311,6 +311,27 @@ fn ingress_queues() -> Result<()> {
     })
 }
 
+// Linux releases a closed AF_XDP pool on a workqueue. Only a queue this
+// fixture just closed may still be busy; live duplicate binds must fail.
+fn reopen(queue: u32) -> Result<PacketSocket> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match PacketSocket::open_on_queue("xdp-rx", queue, XdpMode::Native) {
+            Err(error)
+                if Instant::now() < deadline
+                    && error
+                        .root_cause()
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                        == Some(libc::EBUSY) =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 #[test]
 fn socket_lifecycle() -> Result<()> {
     multi_queue_topology(|_| {
@@ -318,17 +339,17 @@ fn socket_lifecycle() -> Result<()> {
         for first in 0..2 {
             let other = first ^ 1;
             let mut sockets = [None, None];
-            sockets[first] = Some(PacketSocket::open_on_queue(
-                "xdp-rx",
-                first as u32,
-                XdpMode::Native,
-            )?);
+            sockets[first] = Some(if first == 0 {
+                PacketSocket::open_on_queue("xdp-rx", first as u32, XdpMode::Native)?
+            } else {
+                reopen(first as u32)?
+            });
             let program = support::program_id()?;
-            sockets[other] = Some(PacketSocket::open_on_queue(
-                "xdp-rx",
-                other as u32,
-                XdpMode::Native,
-            )?);
+            sockets[other] = Some(if first == 0 {
+                PacketSocket::open_on_queue("xdp-rx", other as u32, XdpMode::Native)?
+            } else {
+                reopen(other as u32)?
+            });
             ensure!(support::program_id()? == program, "program was not reused");
             ensure!(
                 PacketSocket::open_on_queue("xdp-rx", 2, XdpMode::Native).is_err(),
@@ -349,11 +370,7 @@ fn socket_lifecycle() -> Result<()> {
             );
             support::steer(other)?;
             support::probe(&peer, &mut sockets, other, 0, first as u8, 32)?;
-            sockets[first] = Some(PacketSocket::open_on_queue(
-                "xdp-rx",
-                first as u32,
-                XdpMode::Native,
-            )?);
+            sockets[first] = Some(reopen(first as u32)?);
             ensure!(
                 support::program_id()? == program,
                 "reopening a queue replaced the program"

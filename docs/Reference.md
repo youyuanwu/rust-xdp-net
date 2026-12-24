@@ -109,7 +109,7 @@ listener, or a framework.
 
 `run` blocks until all callbacks finish, shutdown is requested, or a worker
 fails. A completed callback leaves its reactor alive until group shutdown,
-including queue zero's ARP owner. All stacks are prepared before callbacks
+including the selected ARP producer. All stacks are prepared before callbacks
 start; readiness of application listeners is up to the application. Normal
 callback completion aborts remaining sockets and cancels leftover local tasks
 once every callback has finished; await application tasks before returning if
@@ -252,10 +252,10 @@ Caller timeouts/cancellation are appropriate while waiting for startup.
 The bridge creates no threads, runtimes, NIC settings, or steering rules.
 
 `listen` binds on every configured worker and combines their accepts; stable
-service steering and queue-zero ARP remain required. Dropping a listener stops
+service steering and a single ARP producer remain required. Dropping a listener stops
 acceptance without closing already accepted streams. `connect` chooses a worker
 and invokes native source-port/RSS selection. Multi-queue clients still require
-`XdpApp::rss`; a bridge cannot bypass native placement guards.
+`XdpApp::tcp_active_open_rss`; a bridge cannot bypass native placement guards.
 Native accept errors, including socket-capacity `OutOfMemory`, terminate that
 listener on every worker and are returned on subsequent accepts. There is no
 automatic retry; callers can drop/recreate the listener after native cleanup.
@@ -401,7 +401,7 @@ For multi-queue clients, opt in independently of TCP:
 ```rust
 let rss = xdp_net::udp::RssConfig::query("dedicated0")?;
 let app = XdpApp::new("dedicated0", "192.0.2.2/24".parse()?)
-    .queues([0, 1]).mode(XdpMode::Native).udp_rss(rss);
+    .queues([0, 1]).mode(XdpMode::Native).udp_client_rss(rss);
 ```
 
 TCP and UDP RSS policies are distinct types sharing the same implementation.
@@ -409,7 +409,7 @@ The UDP query checks the enabled IPv4 **UDP** full-tuple fields, not TCP fields.
 Missing settings fail explicitly; query success is not physical-placement
 verification. Externally verified parameters remain supported for deterministic
 steering. Settings and overriding flow rules must stay stable for socket
-lifetimes, and network ARP must enter queue zero.
+lifetimes, and network ARP must enter the configured producer queue.
 
 The runner shares separate TCP/UDP registries. UDP clients atomically reserve
 only free ports whose remote-to-local tuple maps to their worker, using the
@@ -434,14 +434,14 @@ let mut socket = UdpSocket::bind_server(&worker.reactor, 9000, UdpOptions::defau
 ```
 
 Bind the same service port on every receiving worker. Preconfigure stable
-UDP flow steering and all network ARP to queue zero before clients start;
+UDP flow steering and all network ARP to the selected producer before clients start;
 neither this API nor `XdpApp` configures the NIC or installs flow rules.
 Process each flow and reply from the socket/worker that received the request.
 `send_to` retains DPDK-style datagram semantics: the reply-ownership contract
 is documented, not enforced with a reply token. Arbitrary outbound destinations
 are not receive-placement safe; this opt-in does not enable general UDP clients.
 TCP RSS query success is not evidence of UDP placement. RSS-aware fixed-peer
-clients use the separate `connect`/`udp_rss` path above.
+clients use the separate `connect`/`udp_client_rss` path above.
 
 Sockets, buffers, smoltcp state, and futures remain worker-local. Duplicate
 UDP binds on one worker fail, while distinct workers can share the service port;
@@ -474,7 +474,7 @@ opening. Without a gateway, the existing directly connected behavior is unchange
 
 Every worker gets the same smoltcp default route and retains its own neighbor
 cache. Off-subnet packets keep the remote IP destination but use the gateway's
-Ethernet address, learned through normal ARP and queue-zero sharing. RSS still
+Ethernet address, learned through normal ARP and producer fan-out. RSS still
 hashes the remote TCP/IP tuple, not the gateway IP. Multi-queue TCP clients still
 require a verified RSS policy; configuring a route does not establish placement
 for TCP or UDP.
@@ -622,7 +622,7 @@ smoltcp timestamps, including TCP timers; it does not flush neighbor caches or
 change system time. Cleanup deadlines and port reuse holds still use real
 monotonic time. Do not enable this test utility in deployed applications.
 `ReactorHandle::set_arp_copies_paused` additionally allows saturation tests to
-hold only a nonzero worker's copied ARP ingress while its network ingress,
+hold only a consumer's copied ARP ingress while its network ingress,
 TCP, and timers continue running.
 
 Filter and list cases using nextest filtersets:
@@ -672,7 +672,7 @@ Archives are platform-specific, not universally portable executables.
 
 ## What the tests verify
 
-All 88 cases are defined in
+All networking cases are defined in
 [the Rust integration target](../crates/xdp-net-test/tests/networking/main.rs).
 Per-case [RAII helpers](../crates/xdp-net-test/src/lib.rs) create fresh
 namespaces and a veth pair. Raw cases use one namespace; TCP cases use an
@@ -870,8 +870,9 @@ The [ARP-focused cases](../crates/xdp-net-test/tests/networking/arp.rs) verify:
   its required reply is dropped, learns a later reply, and transfers another
   exact 1 MiB. The isolated Linux peer leaves ARP replies to the controlled raw
   peer, so recovery depends on a fresh wire request rather than a queued reply.
-- The queue-zero ARP ingress contract is explicit: a real ARP request steered
-  to queue one fails `XdpApp` with the cause preserved through cleanup.
+- With default ARP settings, a real ARP request steered to queue one fails
+  `XdpApp` with the cause preserved through cleanup. With `ArpQueue::Last`,
+  a reply on queue one is copied to queue zero.
 - Four TCP/UDP cases drop either actual ARP ring endpoint while both workers
   retain established flows after exact echoes. Pending receive I/O on the
   detecting worker wakes with `BrokenPipe` and the queue-specific cause. Both
@@ -881,13 +882,13 @@ The [ARP-focused cases](../crates/xdp-net-test/tests/networking/arp.rs) verify:
 Unprivileged tests cover queue-zero membership, ordered multi-consumer delivery,
 counted ARP overflow/recovery, fatal disconnection, unexpected-queue ARP, and normal-stack
 validation, learning, expiry, and re-learning using controlled time. Each
-nonzero worker's inbox holds 16 fixed 42-byte replies; a reactor round handles
-at most eight copied replies. Queue zero has no copy inbox. The ARP transport's
+consumer's inbox holds 16 fixed 42-byte replies; a reactor round handles
+at most eight copied replies. The producer has no copy inbox. The ARP transport's
 lock-free guarantee excludes test lifecycle/control channels and executor/kernel
 operations. Capture uses a read-back-verified, bounded 32 MiB receive buffer
 and drains queued packets before checking for capture loss.
 Full inboxes drop only that destination's copy and increment `ArpStats::overflow`;
-other consumers and queue zero continue. Missing neighbors retry discovery,
+other consumers and the producer continue. Missing neighbors retry discovery,
 subject to socket timeouts; no persistent cache snapshot or retry queue is added.
 Disconnection and wrong-queue ARP still fail the group explicitly.
 
@@ -1059,6 +1060,40 @@ slot; an unused token returns both, including during unwinding.
 `XdpDevice` implements smoltcp's Ethernet `Device` with paired RX/TX tokens,
 a 1514-byte Ethernet limit (1500-byte IP MTU), and software checksums.
 Paired RX remains queued when no reply buffer is available.
+
+### Queue sizing and statistics
+
+```rust
+let app = XdpApp::new("server0", "192.0.2.2/24".parse()?)
+    .descriptors(256, 256)
+    .frames_per_queue(512, 512);
+let queues = app.run_with_stats(|worker| async move { my_application(worker).await })?;
+for queue in queues {
+    eprintln!("queue {}: drops={}, full={}", queue.queue_id,
+              queue.kernel.rx_dropped(), queue.kernel.rx_ring_full());
+}
+```
+
+The values shown are the defaults. `descriptors(rx, tx)` sizes RX/fill and
+TX/completion respectively. Both counts must be nonzero powers of two.
+`frames_per_queue(rx, tx)` sizes disjoint pools within each worker's UMEM;
+each pool must cover its own ring. Invalid settings fail before opening any
+socket. The low-level `PacketSocket` and `XdpDevice` constructors accept
+`open_with_config(interface, queue_id, mode, QueueConfig { ... })`.
+Ring capacity absorbs bursts independently of the 16-packet ingress budget.
+Frame counts are constant-time snapshots; the runner audits frame ownership
+at shutdown. `run_with_stats` has the same lifecycle as `run` and returns one
+`QueueStats` per worker in configured order after successful cleanup, including
+the configuration, reactor counters and final kernel `XdpStatistics`. Counts
+cover the entire socket lifetime, not just a measurement window.
+
+For multiple queues, `.arp_queue(ArpQueue::First)` selects queue zero by
+default; `Last` selects the largest configured ID and `Index(id)` an explicit
+member, independent of list order. This does not configure steering. The
+TCP and UDP builders are `tcp_active_open_rss` and `udp_client_rss`; `rss`
+and `udp_rss` remain compatible aliases.
+
+### Reactor and sockets
 
 `runtime::Reactor` owns the device/interface and drives completions, refills,
 bounded ingress, egress, and timers with cooperative yields. The core library

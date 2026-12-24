@@ -186,7 +186,7 @@ fn udp_bridge_clients(network: &Network, routed: bool) -> Result<()> {
     let mut app = XdpApp::new("server0", Ipv4Cidr::new(SERVER, 24))
         .queues([0, 1])
         .mode(XdpMode::Native)
-        .udp_rss(UdpRssConfig::from_verified_parameters(
+        .udp_client_rss(UdpRssConfig::from_verified_parameters(
             UDP_KEY.to_vec(),
             UDP_TABLE.to_vec(),
         )?);
@@ -569,7 +569,7 @@ fn rss_bridge_clients_preserve_worker_ports_and_read_after_half_close() -> Resul
         let app = XdpApp::new("server0", Ipv4Cidr::new(SERVER, 24))
             .queues([0, 1])
             .mode(XdpMode::Native)
-            .rss(RssConfig::from_verified_parameters(
+            .tcp_active_open_rss(RssConfig::from_verified_parameters(
                 key.to_vec(),
                 table.to_vec(),
             )?);

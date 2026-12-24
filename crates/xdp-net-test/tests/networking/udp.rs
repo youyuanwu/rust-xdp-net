@@ -636,7 +636,7 @@ fn connected_clients(network: &Network, routed: bool, workers: u32) -> Result<()
     let (peer_reports, peer_observed) = mpsc::sync_channel(1);
     let mut app = XdpApp::new("server0", ADDRESS);
     if workers == 2 {
-        app = app.queues([1, 0]).mode(XdpMode::Native).udp_rss(
+        app = app.queues([1, 0]).mode(XdpMode::Native).udp_client_rss(
             UdpRssConfig::from_verified_parameters(UDP_RSS_KEY.to_vec(), UDP_RSS_TABLE.to_vec())?,
         );
     }

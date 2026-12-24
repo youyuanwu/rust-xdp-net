@@ -153,10 +153,12 @@ fn queue_zero_arp(mode: PollMode) -> Result<()> {
 fn interrupt_polling_connect_and_timeout_without_tcp_ingress() -> Result<()> {
     topology(false, |network| {
         let mut impairment = peer::Impairment::new("tcp")?;
-        network.run_in_server(|| {
+        let stats = network.run_in_server(|| {
             XdpApp::new("server0", ADDRESS)
+                .descriptors(32, 16)
+                .frames_per_queue(65, 33)
                 .poll_mode(PollMode::Interrupt)
-                .run(|worker| async move {
+                .run_with_stats(|worker| async move {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let before = worker.reactor.statistics();
                     let connect = TcpStream::connect(
@@ -184,6 +186,20 @@ fn interrupt_polling_connect_and_timeout_without_tcp_ingress() -> Result<()> {
                     Ok(())
                 })
         })?;
+        let [queue] = stats.as_slice() else {
+            bail!("expected one queue snapshot")
+        };
+        let frames = queue.reactor.frames;
+        ensure!(
+            frames.tx_free == 33 && frames.rx_ready + frames.rx_refill + frames.rx_kernel == 65,
+            "asymmetric pools not recovered: {queue:?}"
+        );
+        ensure!(
+            queue.reactor.counters.tx_completed > 0
+                && queue.kernel.rx_invalid_descs() == 0
+                && queue.kernel.tx_invalid_descs() == 0,
+            "unexpected final statistics: {queue:?}"
+        );
         ensure!(impairment.stats()?.1 > 0, "no TCP replies were dropped");
         impairment.finish()
     })
@@ -252,19 +268,22 @@ fn routed_clients(queues: u32) -> Result<()> {
             .map(|port| (port, reference_reply_queue(ROUTED_PEER, port) as usize))
             .collect();
         let mut app = XdpApp::new("server0", ADDRESS).gateway(CLIENT);
-        let steering =
-            if queues == 2 {
-                app = app.queues([1, 0]).mode(XdpMode::Native).rss(
-                    RssConfig::from_verified_parameters(RSS_KEY.to_vec(), RSS_TABLE.to_vec())?,
-                );
-                Some(TcpSteering::for_active_opens_from(
-                    ROUTED_PEER,
-                    8001,
-                    &flows,
-                )?)
-            } else {
-                None
-            };
+        let steering = if queues == 2 {
+            app = app
+                .queues([1, 0])
+                .mode(XdpMode::Native)
+                .tcp_active_open_rss(RssConfig::from_verified_parameters(
+                    RSS_KEY.to_vec(),
+                    RSS_TABLE.to_vec(),
+                )?);
+            Some(TcpSteering::for_active_opens_from(
+                ROUTED_PEER,
+                8001,
+                &flows,
+            )?)
+        } else {
+            None
+        };
         network.run_in_peer(|| {
             let listener = LinuxListener::bind((ROUTED_PEER, 8001))?;
             listener.set_nonblocking(true)?;
@@ -543,7 +562,7 @@ fn neighbor_expiry(network: &Network, remote: Ipv4Addr) -> Result<()> {
     let mut app = XdpApp::new("server0", ADDRESS)
         .queues([0, 1])
         .mode(XdpMode::Native)
-        .rss(RssConfig::from_verified_parameters(
+        .tcp_active_open_rss(RssConfig::from_verified_parameters(
             RSS_KEY.to_vec(),
             RSS_TABLE.to_vec(),
         )?);
@@ -705,7 +724,7 @@ fn rss_selected_clients_on_both_workers_follow_verified_reply_rules() -> Result<
         let app = XdpApp::new("server0", ADDRESS)
             .queues([1, 0])
             .mode(XdpMode::Native)
-            .rss(RssConfig::from_verified_parameters(
+            .tcp_active_open_rss(RssConfig::from_verified_parameters(
                 RSS_KEY.to_vec(),
                 RSS_TABLE.to_vec(),
             )?);

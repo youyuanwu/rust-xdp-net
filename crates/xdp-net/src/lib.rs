@@ -86,7 +86,8 @@ pub mod tcp;
 pub mod udp;
 
 #[cfg(feature = "tokio")]
-pub use app::{ShutdownHandle, WorkerContext, XdpApp};
+pub use app::{QueueStats, ShutdownHandle, WorkerContext, XdpApp};
+pub use arp::ArpQueue;
 pub use device::XdpDevice;
 pub use runtime::PollMode;
 #[cfg(feature = "tokio")]
@@ -104,12 +105,62 @@ use xsk_rs::{
 
 pub use xsk_rs::socket::XdpStatistics;
 
-/// Number of frames in each of the disjoint RX and TX pools.
-pub const POOL_SIZE: usize = 32;
-/// Size of each kernel ring, deliberately smaller than the frame pools.
-pub const RING_SIZE: usize = 16;
+/// Default frame count in each of the disjoint RX and TX pools.
+pub const POOL_SIZE: usize = 512;
+/// Default descriptor count in each kernel ring.
+pub const RING_SIZE: usize = 256;
+// Ring capacity absorbs bursts; it must not set the cooperative polling budget.
+const POLL_BATCH: usize = 16;
 /// Maximum untagged Ethernet frame length, excluding FCS.
 pub const MAX_PACKET_SIZE: usize = 1514;
+
+/// Per-queue resources. RX/fill and TX/completion each share a descriptor count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueConfig {
+    pub rx_descriptors: u16,
+    pub tx_descriptors: u16,
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            rx_descriptors: RING_SIZE as u16,
+            tx_descriptors: RING_SIZE as u16,
+            rx_frames: POOL_SIZE as u32,
+            tx_frames: POOL_SIZE as u32,
+        }
+    }
+}
+
+impl QueueConfig {
+    fn validate(self) -> Result<u32> {
+        for (direction, descriptors, frames) in [
+            ("RX", self.rx_descriptors, self.rx_frames),
+            ("TX", self.tx_descriptors, self.tx_frames),
+        ] {
+            ensure!(
+                descriptors.is_power_of_two(),
+                "{direction} descriptors must be a nonzero power of two"
+            );
+            ensure!(
+                frames >= u32::from(descriptors),
+                "{direction} frames must cover the descriptor ring"
+            );
+        }
+        let total = self
+            .rx_frames
+            .checked_add(self.tx_frames)
+            .context("UMEM frame count overflow")?;
+        let frame_size = UmemConfig::default().frame_size().get() as usize;
+        ensure!(
+            total as usize <= isize::MAX as usize / frame_size,
+            "UMEM size overflow"
+        );
+        Ok(total)
+    }
+}
 
 /// Explicit XDP attachment mode. Neither variant permits automatic fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +232,10 @@ pub struct Counters {
 }
 
 struct Pool {
-    states: [State; POOL_SIZE * 2],
+    states: Vec<State>,
+    rx_capacity: usize,
+    rx_kernel: usize,
+    tx_in_flight: usize,
     frame_size: usize,
     rx_refill: Vec<usize>,
     rx_ready: VecDeque<usize>,
@@ -190,16 +244,19 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(frame_size: usize) -> Self {
-        let mut states = [State::RxRefill; POOL_SIZE * 2];
-        states[POOL_SIZE..].fill(State::TxFree);
+    fn new(frame_size: usize, rx: usize, tx: usize) -> Self {
+        let mut states = vec![State::RxRefill; rx + tx];
+        states[rx..].fill(State::TxFree);
         Self {
             states,
+            rx_capacity: rx,
+            rx_kernel: 0,
+            tx_in_flight: 0,
             frame_size,
-            rx_refill: (0..POOL_SIZE).collect(),
-            rx_ready: VecDeque::with_capacity(POOL_SIZE),
-            tx_free: (POOL_SIZE..POOL_SIZE * 2).collect(),
-            tx_pending: VecDeque::with_capacity(POOL_SIZE),
+            rx_refill: (0..rx).collect(),
+            rx_ready: VecDeque::with_capacity(rx),
+            tx_free: (rx..rx + tx).collect(),
+            tx_pending: VecDeque::with_capacity(tx),
         }
     }
 
@@ -243,6 +300,29 @@ impl Pool {
     }
 
     fn counts(&self) -> FrameCounts {
+        let rx_refill = self.rx_refill.len();
+        let rx_ready = self.rx_ready.len();
+        let tx_free = self.tx_free.len();
+        let tx_pending = self.tx_pending.len();
+        // Frames not in a userspace queue or owned by the kernel are leased.
+        FrameCounts {
+            rx_refill,
+            rx_ready,
+            rx_kernel: self.rx_kernel,
+            rx_borrowed: self.rx_capacity - rx_refill - rx_ready - self.rx_kernel,
+            tx_free,
+            tx_pending,
+            tx_in_flight: self.tx_in_flight,
+            tx_reserved: self.states.len()
+                - self.rx_capacity
+                - tx_free
+                - tx_pending
+                - self.tx_in_flight,
+        }
+    }
+
+    #[cfg(any(feature = "tokio", test))]
+    fn audit_counts(&self) -> FrameCounts {
         let mut counts = FrameCounts::default();
         for state in &self.states {
             match state {
@@ -347,6 +427,7 @@ impl TransmitFrame<'_> {
 /// completions, receive descriptors, and replenish RX buffers. No method blocks
 /// waiting for packets. Packet processing does not allocate after construction.
 pub struct PacketSocket {
+    config: QueueConfig,
     umem: Umem,
     tx: TxQueue,
     rx: RxQueue,
@@ -373,6 +454,17 @@ impl PacketSocket {
     /// Only use dedicated interfaces. An existing attachment in the other mode
     /// is rejected; queue and mode failures never fall back to another selection.
     pub fn open_on_queue(interface: &str, queue_id: u32, mode: XdpMode) -> Result<Self> {
+        Self::open_with_config(interface, queue_id, mode, QueueConfig::default())
+    }
+
+    /// Open a dedicated queue with explicit descriptor counts and frame pools.
+    pub fn open_with_config(
+        interface: &str,
+        queue_id: u32,
+        mode: XdpMode,
+        config: QueueConfig,
+    ) -> Result<Self> {
+        let total = config.validate()?;
         let query = InterfaceQuery::open(interface).context("look up interface")?;
         let ifindex = query.identity.index;
         ensure!(
@@ -380,23 +472,20 @@ impl PacketSocket {
             "interface {interface} already has an XDP attachment in a different mode"
         );
         let name = interface.parse().context("invalid interface name")?;
-        let ring_size = u32::try_from(RING_SIZE)?.try_into()?;
+        let rx_size = u32::from(config.rx_descriptors).try_into()?;
+        let tx_size = u32::from(config.tx_descriptors).try_into()?;
         let umem_config = UmemConfig::builder()
-            .fill_queue_size(ring_size)
-            .comp_queue_size(ring_size)
+            .fill_queue_size(rx_size)
+            .comp_queue_size(tx_size)
             .build()?;
         let socket_config = SocketConfig::builder()
-            .rx_queue_size(ring_size)
-            .tx_queue_size(ring_size)
+            .rx_queue_size(rx_size)
+            .tx_queue_size(tx_size)
             .xdp_flags(mode.flags() | XdpFlags::XDP_FLAGS_UPDATE_IF_NOEXIST)
             .bind_flags(BindFlags::XDP_COPY | BindFlags::XDP_USE_NEED_WAKEUP)
             .build();
-        let (umem, descriptors) = Umem::new(
-            umem_config,
-            u32::try_from(POOL_SIZE * 2)?.try_into()?,
-            false,
-        )
-        .context("create UMEM (run the binary with sudo, not cargo)")?;
+        let (umem, descriptors) = Umem::new(umem_config, total.try_into()?, false)
+            .context("create UMEM (run the binary with sudo, not cargo)")?;
         // SAFETY: this UMEM is fresh and is never shared with another socket.
         let (tx, rx, queues) = unsafe { Socket::new(socket_config, &umem, &name, queue_id) }
             .with_context(|| {
@@ -408,19 +497,30 @@ impl PacketSocket {
         );
         let (fill, completion) = queues.context("fill/completion queues missing")?;
         let mut socket = Self {
+            config,
             umem,
             tx,
             rx,
             fill,
             completion,
             descriptors,
-            pool: Pool::new(umem_config.frame_size().get() as usize),
+            pool: Pool::new(
+                umem_config.frame_size().get() as usize,
+                config.rx_frames as usize,
+                config.tx_frames as usize,
+            ),
             counters: Counters::default(),
             stopped: false,
             identity: query.identity,
         };
+        socket.refill(config.rx_descriptors.into());
         socket.progress()?;
         Ok(socket)
+    }
+
+    /// Assigned per-queue capacities, independent of the polling batch size.
+    pub fn config(&self) -> QueueConfig {
+        self.config
     }
 
     pub(crate) fn interface_identity(&self) -> InterfaceIdentity {
@@ -485,13 +585,14 @@ impl PacketSocket {
         let Some((rx_index, tx_index)) = self.pool.reserve_pair() else {
             return Ok(None);
         };
-        let (rx_states, tx_states) = self.pool.states.split_at_mut(POOL_SIZE);
-        let (rx_descs, tx_descs) = self.descriptors.split_at_mut(POOL_SIZE);
+        let split = self.pool.rx_capacity;
+        let (rx_states, tx_states) = self.pool.states.split_at_mut(split);
+        let (rx_descs, tx_descs) = self.descriptors.split_at_mut(split);
         // SAFETY: RX is validated and userspace-owned; TX is reserved. The pools are disjoint.
         let (rx_data, tx_data) = unsafe {
             (
                 self.umem.data(&rx_descs[rx_index]),
-                self.umem.data_mut(&mut tx_descs[tx_index - POOL_SIZE]),
+                self.umem.data_mut(&mut tx_descs[tx_index - split]),
             )
         };
         Ok(Some((
@@ -507,7 +608,7 @@ impl PacketSocket {
                 data: tx_data,
                 lease: TxLease {
                     index: tx_index,
-                    state: &mut tx_states[tx_index - POOL_SIZE],
+                    state: &mut tx_states[tx_index - split],
                     free: &mut self.pool.tx_free,
                     pending: &mut self.pool.tx_pending,
                     queued: &mut self.counters.tx_queued,
@@ -549,8 +650,23 @@ impl PacketSocket {
         Ok(())
     }
 
+    fn refill(&mut self, limit: usize) {
+        for _ in 0..limit {
+            let Some(&index) = self.pool.rx_refill.last() else {
+                break;
+            };
+            // SAFETY: this frame is RX-only and is not borrowed or submitted elsewhere.
+            if unsafe { self.fill.produce_one(&self.descriptors[index]) } == 0 {
+                break;
+            }
+            self.pool.rx_refill.pop();
+            self.pool.states[index] = State::RxKernel;
+            self.pool.rx_kernel += 1;
+        }
+    }
+
     fn progress_inner(&mut self) -> Result<()> {
-        let mut scratch = [self.descriptors[0]; RING_SIZE];
+        let mut scratch = [self.descriptors[0]; POLL_BATCH];
         // SAFETY: scratch describes this UMEM; consumption only overwrites descriptors.
         let completed = unsafe { self.completion.consume(&mut scratch) };
         for desc in &scratch[..completed] {
@@ -558,28 +674,26 @@ impl PacketSocket {
                 .pool
                 .claim(desc.addr(), 0, 0, State::TxKernel, State::TxFree)?;
             self.pool.tx_free.push(index);
+            self.pool.tx_in_flight -= 1;
             self.counters.tx_completed += 1;
         }
 
-        while let Some(&index) = self.pool.rx_refill.last() {
-            // SAFETY: this frame is RX-only and is not borrowed or submitted elsewhere.
-            if unsafe { self.fill.produce_one(&self.descriptors[index]) } == 0 {
-                break;
-            }
-            self.pool.rx_refill.pop();
-            self.pool.states[index] = State::RxKernel;
-        }
+        self.refill(POLL_BATCH);
         if self.fill.needs_wakeup() {
             self.rx.poll(0).context("wake RX socket")?;
         }
 
-        while let Some(&index) = self.pool.tx_pending.front() {
+        for _ in 0..POLL_BATCH {
+            let Some(&index) = self.pool.tx_pending.front() else {
+                break;
+            };
             // SAFETY: this frame is exclusively owned by the pending TX queue.
             if unsafe { self.tx.produce_one(&self.descriptors[index]) } == 0 {
                 break;
             }
             self.pool.tx_pending.pop_front();
             self.pool.states[index] = State::TxKernel;
+            self.pool.tx_in_flight += 1;
             self.counters.tx_submitted += 1;
         }
         if self.tx.needs_wakeup() {
@@ -597,13 +711,14 @@ impl PacketSocket {
                 State::RxReady,
             )?;
             self.descriptors[index] = *desc;
+            self.pool.rx_kernel -= 1;
             self.pool.rx_ready.push_back(index);
             self.counters.rx_received += 1;
         }
         Ok(())
     }
 
-    /// Inspect ownership without exposing raw descriptors.
+    /// Inspect ownership in constant time without exposing raw descriptors.
     pub fn frame_counts(&self) -> FrameCounts {
         self.pool.counts()
     }
@@ -626,9 +741,34 @@ impl PacketSocket {
 mod tests {
     use super::*;
 
+    fn pool() -> Pool {
+        Pool::new(4096, POOL_SIZE, POOL_SIZE)
+    }
+
+    #[test]
+    fn asymmetric_pools_account_for_queued_kernel_and_leased_frames() {
+        let mut pool = Pool::new(4096, 3, 5);
+        let ready = pool.rx_refill.pop().unwrap();
+        pool.states[ready] = State::RxReady;
+        pool.rx_ready.push_back(ready);
+        pool.states[pool.rx_refill.pop().unwrap()] = State::RxKernel;
+        pool.rx_kernel += 1;
+        pool.states[pool.tx_free.pop().unwrap()] = State::TxKernel;
+        pool.tx_in_flight += 1;
+        let pending = pool.tx_free.pop().unwrap();
+        pool.states[pending] = State::TxPending;
+        pool.tx_pending.push_back(pending);
+        assert_eq!(pool.counts(), pool.audit_counts());
+        let (rx, tx) = pool.reserve_pair().unwrap();
+        assert!(rx < 3 && tx >= 3);
+        assert_eq!(pool.counts(), pool.audit_counts());
+        assert_eq!(pool.counts().rx_borrowed, 1);
+        assert_eq!(pool.counts().tx_reserved, 1);
+    }
+
     #[test]
     fn descriptors_cannot_cross_pools_or_be_completed_twice() {
-        let mut pool = Pool::new(4096);
+        let mut pool = pool();
         let tx_addr = POOL_SIZE * 4096 + 256;
         assert!(
             pool.claim(tx_addr, 60, 0, State::RxKernel, State::RxReady)
@@ -649,7 +789,7 @@ mod tests {
 
     #[test]
     fn invalid_rx_descriptors_do_not_transfer_ownership() {
-        let mut pool = Pool::new(4096);
+        let mut pool = pool();
         pool.states[0] = State::RxKernel;
         for (addr, length, options) in [
             (POOL_SIZE * 2 * 4096, 60, 0),
@@ -667,7 +807,7 @@ mod tests {
 
     #[test]
     fn abandoned_rx_lease_is_recycled_even_on_unwind() {
-        let mut pool = Pool::new(4096);
+        let mut pool = pool();
         pool.rx_refill.pop();
         pool.states[POOL_SIZE - 1] = State::RxBorrowed;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -685,7 +825,7 @@ mod tests {
 
     #[test]
     fn tx_reservation_unwind_does_not_queue_or_lose_the_frame() {
-        let mut pool = Pool::new(4096);
+        let mut pool = pool();
         let index = pool.tx_free.pop().unwrap();
         pool.states[index] = State::TxReserved;
         let mut queued = 0;
@@ -709,7 +849,7 @@ mod tests {
 
     #[test]
     fn committed_tx_reservation_is_not_returned_to_the_free_pool() {
-        let mut pool = Pool::new(4096);
+        let mut pool = pool();
         let index = pool.tx_free.pop().unwrap();
         pool.states[index] = State::TxReserved;
         let mut queued = 0;
@@ -732,7 +872,7 @@ mod tests {
 
     #[test]
     fn paired_receive_preserves_rx_until_a_reply_buffer_is_available() {
-        let mut pool = Pool::new(4096);
+        let mut pool = pool();
         pool.rx_refill.retain(|index| *index != 0);
         pool.states[0] = State::RxReady;
         pool.rx_ready.push_back(0);

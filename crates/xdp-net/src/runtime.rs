@@ -35,7 +35,7 @@ use smoltcp::{
 
 use crate::ports::{PortLease, REUSE_DELAY};
 use crate::tcp::{PortRegistry, RssConfig};
-use crate::{Counters, FrameCounts, POOL_SIZE, RING_SIZE, XdpDevice, arp::ArpStats};
+use crate::{Counters, FrameCounts, POLL_BATCH, XdpDevice, arp::ArpStats};
 
 pub(crate) const MAX_SOCKETS: usize = 128;
 const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -388,7 +388,7 @@ impl ReactorHandle {
 
     /// Pause copied ARP ingress for controlled saturation tests with `test-util`.
     ///
-    /// Only nonzero ARP-sharing queues support this control. It takes effect on
+    /// Only ARP consumers support this control. It takes effect on
     /// the next reactor round; network ingress, TCP, and timers keep running.
     #[cfg(feature = "test-util")]
     pub fn set_arp_copies_paused(&self, paused: bool) -> io::Result<()> {
@@ -397,7 +397,7 @@ impl ReactorHandle {
         let control = shared.arp_copies_paused.as_mut().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "ARP copy pause requires a nonzero ARP-sharing queue",
+                "ARP copy pause requires an ARP consumer queue",
             )
         })?;
         *control = paused;
@@ -489,8 +489,7 @@ impl Reactor {
         shared.udp_supported = !device.shares_arp();
         #[cfg(feature = "test-util")]
         {
-            shared.arp_copies_paused =
-                (device.shares_arp() && device.queue_id() != 0).then_some(false);
+            shared.arp_copies_paused = device.arp_wake().map(|_| false);
             shared.arp_endpoint_disconnect = device.shares_arp().then_some(false);
         }
         shared.statistics.frames = device.packet_socket().frame_counts();
@@ -573,7 +572,7 @@ impl Reactor {
         } = &mut *shared;
         interface.poll_maintenance(timestamp);
         let mut ingress = false;
-        for _ in 0..RING_SIZE {
+        for _ in 0..POLL_BATCH {
             if interface.poll_ingress_single(timestamp, device, sockets)
                 == PollIngressSingleResult::None
             {
@@ -591,7 +590,7 @@ impl Reactor {
         // including when RX is blocked on a paired TX token.
         let active = ingress
             || frames.rx_ready != 0
-            || frames.tx_free != POOL_SIZE
+            || frames.tx_free != device.packet_socket().config().tx_frames as usize
             || counters.tx_queued != shared.statistics.counters.tx_queued
             || counters.tx_completed != shared.statistics.counters.tx_completed;
         shared.statistics = ReactorStats {
@@ -623,7 +622,10 @@ impl Reactor {
 
     fn finished(&self, drain_tx: bool) -> bool {
         let shared = self.handle.shared.borrow();
-        shared.shutdown && (!drain_tx || shared.statistics.frames.tx_free == POOL_SIZE)
+        let frames = shared.statistics.frames;
+        shared.shutdown
+            && (!drain_tx
+                || (frames.tx_reserved == 0 && frames.tx_pending == 0 && frames.tx_in_flight == 0))
     }
 
     fn fail(&self, error: &anyhow::Error) {

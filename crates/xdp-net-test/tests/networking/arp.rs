@@ -19,7 +19,7 @@ use smoltcp::wire::{
 };
 use tokio::sync::watch;
 use xdp_net::{
-    WorkerContext, XdpApp, XdpMode,
+    ArpQueue, WorkerContext, XdpApp, XdpMode,
     arp::ARP_INBOX_CAPACITY,
     runtime::ReactorStats,
     tcp::{TcpListener, TcpOptions},
@@ -692,6 +692,75 @@ fn tcp_arp_overflow_recovers_with_live_traffic() -> Result<()> {
     })
 }
 
+fn steer_arp_to_one() -> Result<()> {
+    command(
+        "tc",
+        &[
+            "filter", "delete", "dev", "client0", "parent", "1:", "pref", "1",
+        ],
+    )?;
+    command(
+        "tc",
+        &[
+            "filter",
+            "add",
+            "dev",
+            "client0",
+            "parent",
+            "1:",
+            "protocol",
+            "arp",
+            "pref",
+            "1",
+            "matchall",
+            "action",
+            "skbedit",
+            "queue_mapping",
+            "1",
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn last_arp_queue_delivers_to_zero() -> Result<()> {
+    multi_queue_tcp_topology(|network| {
+        let _steering = TcpSteering::new(&[(42000, 0)])?;
+        steer_arp_to_one()?;
+        let (ready, received) = mpsc::sync_channel(2);
+        network.with_app(
+            XdpApp::new("server0", Ipv4Cidr::new(SERVER, 24))
+                .queues([1, 0])
+                .arp_queue(ArpQueue::Last)
+                .mode(XdpMode::Native),
+            |worker| {
+                let ready = ready.clone();
+                async move {
+                    ready.try_send(worker.queue_id)?;
+                    loop {
+                        let stats = worker.reactor.statistics().arp;
+                        if stats.received > 0 || stats.forwarded > 0 {
+                            ensure!(
+                                (worker.queue_id == 0 && stats.received > 0)
+                                    || (worker.queue_id == 1 && stats.forwarded > 0),
+                                "incorrect ARP producer: {stats:?}"
+                            );
+                            return Ok(());
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+            },
+            |_| {
+                received.recv_timeout(Duration::from_secs(3))?;
+                received.recv_timeout(Duration::from_secs(3))?;
+                RawSocket::packet()?.send(&arp_packet(ArpOperation::Reply, CLIENT))?;
+                Ok(())
+            },
+        )
+    })
+}
+
 #[test]
 fn tcp_unexpected_arp_queue() -> Result<()> {
     multi_queue_tcp_topology(|network| {
@@ -714,32 +783,7 @@ fn tcp_unexpected_arp_queue() -> Result<()> {
                     let first = received.recv_timeout(Duration::from_secs(3))?;
                     let second = received.recv_timeout(Duration::from_secs(3))?;
                     ensure!(first != second, "duplicate worker readiness");
-                    command(
-                        "tc",
-                        &[
-                            "filter", "delete", "dev", "client0", "parent", "1:", "pref", "1",
-                        ],
-                    )?;
-                    command(
-                        "tc",
-                        &[
-                            "filter",
-                            "add",
-                            "dev",
-                            "client0",
-                            "parent",
-                            "1:",
-                            "protocol",
-                            "arp",
-                            "pref",
-                            "1",
-                            "matchall",
-                            "action",
-                            "skbedit",
-                            "queue_mapping",
-                            "1",
-                        ],
-                    )?;
+                    steer_arp_to_one()?;
                     let peer = RawSocket::packet()?;
                     peer.send(&arp_packet(ArpOperation::Request, CLIENT))?;
                     Ok(())
