@@ -17,6 +17,7 @@ use xdp_net::bridge::BridgeTcpListener;
 pub struct BridgeIncoming(BoxStream<'static, io::Result<BridgeIo>>);
 
 impl BridgeIncoming {
+    /// Adapt a bridge TCP listener to tonic's incoming connection stream.
     pub fn new(listener: BridgeTcpListener) -> Self {
         let incoming = stream::unfold(Some(listener), |listener| async move {
             let mut listener = listener?;

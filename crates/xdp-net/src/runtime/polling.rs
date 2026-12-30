@@ -26,8 +26,11 @@ pub enum PollMode {
     Busy,
     /// Wait after the first idle round.
     Interrupt,
-    /// Wait after this many consecutive idle rounds, not packets or microseconds.
-    Adaptive { idle_poll_threshold: NonZeroU32 },
+    /// Poll through short idle periods before waiting for socket readiness.
+    Adaptive {
+        /// Consecutive idle rounds before waiting, not packets or microseconds.
+        idle_poll_threshold: NonZeroU32,
+    },
 }
 
 impl PollMode {
@@ -93,6 +96,7 @@ impl<R: Runtime> NetworkPoller<R> {
         })
     }
 
+    /// Obtain a thread-local socket handle for the reactor driven by this poller.
     pub fn handle(&self) -> ReactorHandle {
         self.reactor.handle()
     }

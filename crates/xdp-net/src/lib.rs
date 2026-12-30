@@ -117,9 +117,13 @@ pub const MAX_PACKET_SIZE: usize = 1514;
 /// Per-queue resources. RX/fill and TX/completion each share a descriptor count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueConfig {
+    /// Number of descriptors in each of the RX and fill rings.
     pub rx_descriptors: u16,
+    /// Number of descriptors in each of the TX and completion rings.
     pub tx_descriptors: u16,
+    /// UMEM frames reserved for receive, at least `rx_descriptors`.
     pub rx_frames: u32,
+    /// UMEM frames reserved for transmit, at least `tx_descriptors`.
     pub tx_frames: u32,
 }
 
@@ -165,7 +169,9 @@ impl QueueConfig {
 /// Explicit XDP attachment mode. Neither variant permits automatic fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XdpMode {
+    /// Attach XDP through the kernel's generic socket buffer path.
     Generic,
+    /// Request driver-level XDP attachment without falling back to generic mode.
     Native,
 }
 
@@ -212,22 +218,34 @@ enum State {
 /// Ownership accounting, including frames whose completions are not yet consumed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameCounts {
+    /// Recycled RX frames waiting to be posted to the fill ring.
     pub rx_refill: usize,
+    /// Frames posted to the kernel whose RX descriptors have not been consumed.
     pub rx_kernel: usize,
+    /// Received frames queued locally for delivery.
     pub rx_ready: usize,
+    /// Frames held by live receive tokens.
     pub rx_borrowed: usize,
+    /// TX frames available for reservation.
     pub tx_free: usize,
+    /// Frames reserved by transmit tokens but not yet queued.
     pub tx_reserved: usize,
+    /// Queued frames awaiting submission to the TX ring.
     pub tx_pending: usize,
+    /// Submitted frames whose completion has not yet been consumed.
     pub tx_in_flight: usize,
 }
 
 /// Cumulative application-side queue activity.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counters {
+    /// Frames committed by the application for transmission.
     pub tx_queued: u64,
+    /// Frames submitted to the kernel through the TX ring.
     pub tx_submitted: u64,
+    /// TX frames reclaimed from the completion ring.
     pub tx_completed: u64,
+    /// Frames taken from the RX ring into the local receive queue.
     pub rx_received: u64,
 }
 

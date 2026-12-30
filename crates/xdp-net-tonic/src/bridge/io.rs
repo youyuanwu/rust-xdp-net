@@ -14,6 +14,7 @@ use xdp_net::bridge::BridgeTcpStream;
 pub struct BridgeIo(Compat<BridgeTcpStream>);
 
 impl BridgeIo {
+    /// Adapt the relay to Tokio I/O while retaining the original socket addresses.
     pub fn new(stream: BridgeTcpStream) -> Self {
         Self(stream.compat())
     }

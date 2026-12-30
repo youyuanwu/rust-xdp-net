@@ -92,6 +92,8 @@ pub struct XdpBridge {
 pub type TcpBridge = XdpBridge;
 
 impl XdpBridge {
+    /// Configure the expected worker queues. IDs must be unique and multi-queue sets must include
+    /// zero.
     pub fn new(queues: impl IntoIterator<Item = u32>) -> io::Result<Self> {
         let queues: Vec<_> = queues.into_iter().collect();
         if queues.is_empty()
@@ -115,6 +117,7 @@ impl XdpBridge {
         })
     }
 
+    /// Wait for every configured worker to register or for a bridge failure.
     pub async fn wait_ready(&self) -> io::Result<()> {
         let mut registry = self.shared.registry.subscribe();
         let ready = registry
@@ -468,6 +471,7 @@ impl BridgeTcpListener {
             || (self.incoming.is_closed() && self.incoming.is_empty())
     }
 
+    /// Wait for a connection handed off by a listening worker, or a listener or worker error.
     pub async fn accept(&mut self) -> io::Result<BridgeTcpStream> {
         let mut state = self.state.subscribe();
         tokio::select! {
@@ -528,12 +532,15 @@ pub struct BridgeTcpStream {
 }
 
 impl BridgeTcpStream {
+    /// Local IPv4 endpoint recorded when the relay was created.
     pub fn local_addr(&self) -> SocketAddrV4 {
         self.local
     }
+    /// Remote IPv4 endpoint of the worker's TCP connection.
     pub fn peer_addr(&self) -> SocketAddrV4 {
         self.peer
     }
+    /// Interface queue on which the native TCP stream lives.
     pub fn queue_id(&self) -> u32 {
         self.queue
     }

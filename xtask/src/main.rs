@@ -1,3 +1,5 @@
+//! Build the networking test archive as a normal user and run it in isolated network namespaces.
+
 use anyhow::{Context, Result, ensure};
 use nix::{
     sys::signal::{Signal, kill},

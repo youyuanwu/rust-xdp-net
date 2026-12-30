@@ -16,6 +16,7 @@ use xdp_net::{bridge::XdpBridge, tcp::TcpOptions};
 pub struct BridgeConnector(XdpBridge);
 
 impl BridgeConnector {
+    /// Route cleartext tonic connections through this bridge's network workers.
     pub fn new(bridge: XdpBridge) -> Self {
         Self(bridge)
     }

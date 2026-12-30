@@ -16,6 +16,7 @@ impl tonic_tls::Incoming for BridgeIncoming {
 pub struct BridgeTransport(XdpBridge);
 
 impl BridgeTransport {
+    /// Use the bridge for TCP dialing and leave the TLS handshake to the enclosing connector.
     pub fn new(bridge: XdpBridge) -> Self {
         Self(bridge)
     }

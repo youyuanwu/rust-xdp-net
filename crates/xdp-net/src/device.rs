@@ -63,6 +63,7 @@ impl XdpDevice {
         Ok(self)
     }
 
+    /// Return this device's queue-local ARP fan-out counters.
     pub fn arp_stats(&self) -> ArpStats {
         self.fanout
             .as_ref()

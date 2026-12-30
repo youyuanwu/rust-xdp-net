@@ -32,6 +32,7 @@ struct Send {
 /// Bridge-only receive losses, excluding native socket and AF_XDP drops.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BridgeUdpStats {
+    /// Datagrams dropped because the relay's receive queue was full.
     pub rx_dropped: u64,
 }
 
@@ -60,13 +61,16 @@ pub struct BridgeUdpSocket {
 }
 
 impl BridgeUdpSocket {
+    /// Return the native socket's bound IPv4 address and port.
     pub fn local_addr(&self) -> SocketAddrV4 {
         self.local
     }
+    /// Return the queue owning the native UDP socket.
     pub fn queue_id(&self) -> u32 {
         self.queue
     }
 
+    /// Return the fixed peer or `NotConnected` for an unconnected socket.
     pub fn peer_addr(&self) -> io::Result<SocketAddrV4> {
         self.check()?;
         self.peer.ok_or_else(|| {
@@ -77,6 +81,7 @@ impl BridgeUdpSocket {
         })
     }
 
+    /// Snapshot receive losses in the bridge, excluding native socket and NIC drops.
     pub fn statistics(&self) -> BridgeUdpStats {
         BridgeUdpStats {
             rx_dropped: self.dropped.load(Ordering::Relaxed),
@@ -128,6 +133,7 @@ impl BridgeUdpSocket {
         }
     }
 
+    /// Queue one datagram for the fixed peer and wait for the native enqueue result.
     pub async fn send(&self, data: &[u8]) -> io::Result<usize> {
         self.send_to(data, self.peer_addr()?).await
     }
@@ -162,6 +168,8 @@ impl BridgeUdpSocket {
         Ok((datagram.payload.len(), datagram.metadata))
     }
 
+    /// Receive one datagram from the fixed peer. A short buffer consumes it and returns
+    /// `InvalidData`.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
         self.peer_addr()?;
         self.recv_from(buffer).await.map(|(length, _)| length)

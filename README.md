@@ -7,6 +7,46 @@ with worker-local HTTP/1.1, HTTP/2, axum, TLS, and gRPC adapters.
 address must not be assigned to Linux. Running requires AF_XDP/BPF privileges.
 Sharing the host's NIC with Linux is [design-only](docs/SameNic.md).
 
+On Azure MANA, [net-bench](https://github.com/youyuanwu/net-bench) measured
+[417 us p99 latency](https://github.com/youyuanwu/net-bench/blob/main/docs/bench/azure-mana-f2als-v7/archive/2026-12-29/latency.md#results)
+for 64-byte echoes with `xdp-adaptive`. **Provisional:** [kernel warnings](https://github.com/youyuanwu/net-bench/issues/15)
+in every run prevented a reliable speedup comparison.
+
+## Architecture
+
+```text
++--------------------------------+--------------------------------+
+| xdp-net-http                   | xdp-net-tonic                  |
+| HTTP/1.1, HTTP/2, axum         | gRPC over HTTP/2               |
++--------------------------------+--------------------------------+
+                |                                 |
+                v                                 v
++-----------------------------------------------------------------+
+| xdp-net: worker-local TCP/UDP sockets and async reactor         |
+| RX polling: busy, interrupt or adaptive                         |
++-----------------------------------------------------------------+
+                                 |
+                                 v
++-----------------------------------------------------------------+
+| smoltcp: userspace TCP/IP stack over XdpDevice                  |
++-----------------------------------------------------------------+
+                                 |
+                                 v
++-----------------------------------------------------------------+
+| PacketSocket: AF_XDP rings and packet memory (UMEM) per queue   |
++-----------------------------------------------------------------+
+                                 |
+                                 v
++-----------------------------------------------------------------+
+| Linux AF_XDP (copy mode), XDP receive steering and NIC driver   |
++-----------------------------------------------------------------+
+```
+
+Applications can use TCP/UDP directly or work with
+[raw Ethernet frames](docs/Reference.md#library-apis) through `PacketSocket`.
+The TCP/IP stack runs in userspace, but the kernel still handles AF_XDP
+packet I/O.
+
 ## Libraries
 
 Each crate guide includes server and client examples:
@@ -20,8 +60,19 @@ Each crate guide includes server and client examples:
 Use path dependencies from this checkout; the crates are not published.
 Native sockets stay on their owning worker's thread. The Tokio runner supplies
 a reactor and LocalSet per queue; bridges support external Tokio tasks.
-The [core poller](docs/Reference.md#custom-executors) supports busy, interrupt,
-and adaptive polling without Tokio.
+
+## RX polling modes
+
+`XdpApp::poll_mode` selects how workers handle idle queues:
+
+- **Busy** (default): poll continuously, yielding to local tasks each round.
+- **Interrupt**: wait after the first idle round.
+- **Adaptive**: keep polling through short gaps, then wait after a configurable
+  number of consecutive idle rounds.
+
+Both waiting modes use Linux AF_XDP socket readiness, not direct NIC interrupt
+control. See [worker configuration](docs/Reference.md#worker-polling) or use
+the [core poller](docs/Reference.md#custom-executors) without Tokio.
 
 ## Quick start
 
@@ -41,6 +92,8 @@ sudo -A target/debug/examples/tcp_echo_server dedicated0 --address 192.0.2.2/24 
 ```
 
 This starts a TCP echo server on queue zero in generic XDP/copy mode.
+For adaptive polling, append `--poll-mode adaptive --idle-poll-threshold 64`
+to the server command.
 From a directly connected Linux peer configured as `192.0.2.1/24`, use netcat:
 
 ```sh
@@ -87,8 +140,7 @@ See the [TCP client](crates/xdp-net/README.md#tcp-client) and the
 
 ## Current limits
 
-- AF_XDP uses copy mode. Busy polling is the default; the runner also supports
-  [interrupt and adaptive polling](docs/Reference.md#worker-polling).
+- AF_XDP uses copy mode.
 - [Queue sizing](docs/Reference.md#queue-sizing-and-statistics) defaults to 256
   descriptors per ring and separate pools of 512 RX and 512 TX frames per queue.
 - Multi-queue TCP/UDP requires stable receive steering and all network ARP on

@@ -26,13 +26,18 @@ pub enum ArpQueue {
 pub const ARP_INBOX_CAPACITY: usize = 16;
 pub(crate) const ARP_FRAME_SIZE: usize = 42;
 
+/// Per-queue ARP reply sharing counters, not counts of neighbor cache updates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ArpStats {
+    /// Reply copies successfully placed in other workers' inboxes.
     pub forwarded: u64,
+    /// Forwarded replies removed from this worker's inbox.
     pub received: u64,
     /// Copies dropped because a destination inbox was full.
     pub overflow: u64,
+    /// Failures caused by a required fan-out peer disconnecting.
     pub disconnected: u64,
+    /// Wire ARP frames received outside the configured producer queue.
     pub unexpected_queue: u64,
 }
 
@@ -106,10 +111,12 @@ impl ArpFanout {
         Ok(endpoints)
     }
 
+    /// Return the interface queue that owns this endpoint.
     pub fn queue(&self) -> u32 {
         self.queue
     }
 
+    /// Return a snapshot of this endpoint's fan-out counters.
     pub fn stats(&self) -> ArpStats {
         self.stats
     }

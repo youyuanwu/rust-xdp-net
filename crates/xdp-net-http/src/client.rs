@@ -17,11 +17,17 @@ use crate::{BoxError, Connection, HttpVersion};
 /// Transport setup, URI validation, or HTTP protocol failure.
 #[derive(Debug)]
 pub enum Error<E = io::Error> {
+    /// The selected transport could not establish a connection.
     Connect(E),
+    /// The HTTP handshake or request failed after transport setup.
     Http(http_local::Error),
+    /// The request URI lacks a scheme or destination authority.
     MissingAuthority,
+    /// The URI includes user information, which is not supported.
     UnsupportedUserInfo,
+    /// The URI authority cannot be encoded as an HTTP Host header.
     InvalidHost(InvalidHeaderValue),
+    /// The selected HTTP version requires a feature not enabled in this build.
     UnsupportedProtocol,
 }
 
@@ -54,7 +60,9 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
 /// Native TCP options and the explicitly selected HTTP protocol.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientConfig {
+    /// Socket buffers and timeouts for native TCP connections.
     pub tcp: TcpOptions,
+    /// HTTP protocol to use after the transport connects.
     pub http_version: HttpVersion,
 }
 
@@ -78,9 +86,12 @@ impl Default for ClientConfig {
 /// A pool's connector policy must remain stable while cached connections exist;
 /// create a separate pool or clear it before changing trust/identity/routing.
 pub trait Transport {
+    /// Connected, worker-local byte stream ready for HTTP.
     type Io: AsyncRead + AsyncWrite + Unpin + 'static;
+    /// Transport-specific error returned before the HTTP handshake.
     type Error;
 
+    /// Dial `uri` and complete any transport negotiation required by `version`.
     fn connect(
         &self,
         uri: Uri,
@@ -110,6 +121,7 @@ pub struct TcpConnector {
 }
 
 impl TcpConnector {
+    /// Configure cleartext connections on the given reactor with the supplied socket options.
     pub fn new(reactor: ReactorHandle, options: TcpOptions) -> Self {
         Self { reactor, options }
     }
@@ -136,10 +148,12 @@ pub struct XdpHttpClient<C = TcpConnector> {
 }
 
 impl XdpHttpClient {
+    /// Create an HTTP/1.1 client with default native TCP settings.
     pub fn new(reactor: ReactorHandle) -> Self {
         Self::with_config(reactor, ClientConfig::default())
     }
 
+    /// Create a native client with explicit TCP settings and HTTP version.
     pub fn with_config(reactor: ReactorHandle, config: ClientConfig) -> Self {
         Self::with_transport(TcpConnector::new(reactor, config.tcp), config.http_version)
     }
@@ -151,10 +165,12 @@ impl XdpHttpClient {
 }
 
 impl<C> XdpHttpClient<C> {
+    /// Use a caller-supplied transport for each connection with the specified HTTP version.
     pub fn with_transport(transport: C, version: HttpVersion) -> Self {
         Self { transport, version }
     }
 
+    /// Return the HTTP version requested for new connections.
     pub fn http_version(&self) -> HttpVersion {
         self.version
     }
