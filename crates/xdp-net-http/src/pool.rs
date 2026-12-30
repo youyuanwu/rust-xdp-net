@@ -32,7 +32,9 @@ use crate::{
 /// one. Collection is periodic, and expired entries are also removed on checkout.
 #[derive(Clone, Copy, Debug)]
 pub struct PoolConfig {
+    /// Expire unused connections after this interval, or disable expiry with `None`.
     pub idle_timeout: Option<Duration>,
+    /// Maximum idle connections per origin. Zero disables reuse and sharing.
     pub max_idle_per_host: usize,
 }
 
@@ -58,10 +60,12 @@ pub struct ConnectionPool<C = TcpConnector> {
 }
 
 impl ConnectionPool {
+    /// Create a worker-local HTTP/1.1 pool with default TCP and cache settings.
     pub fn new(reactor: ReactorHandle) -> Self {
         Self::build(reactor, ClientConfig::default(), PoolConfig::default())
     }
 
+    /// Configure native TCP connections and the idle cache for this reactor.
     pub fn with_config(
         reactor: ReactorHandle,
         client: ClientConfig,

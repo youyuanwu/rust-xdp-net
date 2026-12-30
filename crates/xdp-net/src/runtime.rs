@@ -324,6 +324,7 @@ impl Shared {
 /// A snapshot updated after each completed round and during failure cleanup.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReactorStats {
+    /// Network polling rounds completed by this reactor.
     pub rounds: u64,
     /// AF_XDP readiness wakes that brought packets into the local RX queue.
     pub rx_wakes: u64,
@@ -331,8 +332,11 @@ pub struct ReactorStats {
     pub software_wakes: u64,
     /// Stack, cleanup, or safety timer expirations while waiting.
     pub timer_wakes: u64,
+    /// Current distribution of UMEM frames across ownership states.
     pub frames: FrameCounts,
+    /// Cumulative packet activity at the AF_XDP rings.
     pub counters: Counters,
+    /// ARP reply sharing and placement counters for this queue.
     pub arp: ArpStats,
 }
 
@@ -346,6 +350,7 @@ pub struct ReactorHandle {
 }
 
 impl ReactorHandle {
+    /// Read the last recorded snapshot without querying the kernel.
     pub fn statistics(&self) -> ReactorStats {
         self.shared.borrow().statistics
     }
@@ -501,6 +506,7 @@ impl Reactor {
         }
     }
 
+    /// Create a thread-local handle for this reactor's sockets and shutdown control.
     pub fn handle(&self) -> ReactorHandle {
         self.handle.clone()
     }

@@ -104,7 +104,9 @@ pub use tonic::service::Routes;
 /// Endpoint validation, caller transport setup, or HTTP/2 handshake failure.
 #[derive(Debug)]
 pub enum ConnectError<E = io::Error> {
+    /// The URI or protocol cannot be used as a gRPC channel endpoint.
     Endpoint(ChannelError),
+    /// The transport setup or HTTP/2 handshake failed.
     Transport(xdp_net_http::Error<E>),
 }
 

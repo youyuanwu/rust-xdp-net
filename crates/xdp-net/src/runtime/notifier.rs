@@ -11,7 +11,9 @@ use std::{
 
 /// Descriptor readiness and monotonic timers for a [`super::NetworkPoller`].
 pub trait Runtime {
+    /// Worker-local readiness registration for the AF_XDP socket.
     type Notifier: FdNotifier;
+    /// Cancellable future that completes at a monotonic deadline.
     type Timer: Future<Output = ()>;
 
     /// The clock used for stack progress and timer deadlines.

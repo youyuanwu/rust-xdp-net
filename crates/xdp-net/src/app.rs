@@ -58,11 +58,13 @@ impl Default for ShutdownHandle {
 }
 
 impl ShutdownHandle {
+    /// Request shutdown of all workers without waiting for them to exit.
     pub fn request(&self) {
         self.state
             .send_modify(|state| state.shutdown_requested = true);
     }
 
+    /// Whether a group shutdown request has already been recorded.
     pub fn is_requested(&self) -> bool {
         self.state.borrow().shutdown_requested
     }
@@ -94,17 +96,24 @@ impl ShutdownHandle {
 /// await application tasks before returning if they must complete. Tasks still
 /// running at group shutdown are cancelled with their worker's LocalSet.
 pub struct WorkerContext {
+    /// Interface queue owned by this worker.
     pub queue_id: u32,
+    /// Thread-local handle for opening and managing sockets on this queue.
     pub reactor: ReactorHandle,
+    /// Shared control handle for stopping the worker group.
     pub shutdown: ShutdownHandle,
 }
 
 /// Final queue snapshot, captured after TX reclamation and before closing the socket.
 #[derive(Clone, Copy, Debug)]
 pub struct QueueStats {
+    /// Interface queue that produced these shutdown statistics.
     pub queue_id: u32,
+    /// Descriptor and frame capacities used by this worker.
     pub config: QueueConfig,
+    /// Final snapshot of worker activity and frame ownership.
     pub reactor: ReactorStats,
+    /// AF_XDP socket counters read from the kernel at shutdown.
     pub kernel: XdpStatistics,
 }
 
@@ -128,6 +137,7 @@ pub struct XdpApp {
 }
 
 impl XdpApp {
+    /// Configure queue zero on the dedicated interface with the supplied userspace IPv4 prefix.
     pub fn new(interface: impl Into<String>, address: Ipv4Cidr) -> Self {
         Self {
             interface: interface.into(),
@@ -144,6 +154,7 @@ impl XdpApp {
         }
     }
 
+    /// Select the interface queue IDs to open, with one worker per queue.
     pub fn queues(mut self, queues: impl IntoIterator<Item = u32>) -> Self {
         self.queues = queues.into_iter().collect();
         self
@@ -171,6 +182,7 @@ impl XdpApp {
         self
     }
 
+    /// Choose generic or native XDP attachment independently of the worker polling policy.
     pub fn mode(mut self, mode: XdpMode) -> Self {
         self.mode = mode;
         self
@@ -192,6 +204,7 @@ impl XdpApp {
         self
     }
 
+    /// Clone the group shutdown handle before entering the blocking runner.
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         self.shutdown.clone()
     }

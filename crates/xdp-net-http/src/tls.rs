@@ -45,6 +45,7 @@ pub struct TlsTransport {
 }
 
 impl TlsTransport {
+    /// Combine native TCP dialing with a configured TLS connector for HTTPS requests.
     pub fn new(reactor: ReactorHandle, options: TcpOptions, tls: TlsConnector) -> Self {
         Self {
             reactor,
@@ -159,6 +160,7 @@ pub struct TlsConnector {
 }
 
 impl TlsConnector {
+    /// Validate the fixed certificate name and SNI configuration before dialing.
     pub fn new(connector: SslConnector, server_name: impl Into<String>) -> io::Result<Self> {
         let server_name = server_name.into();
         if server_name.is_empty() {
@@ -229,6 +231,7 @@ pub struct TlsAcceptor {
 }
 
 impl TlsAcceptor {
+    /// Wrap the caller's server certificate and TLS policy for incoming connections.
     pub fn new(acceptor: SslAcceptor) -> Self {
         Self { acceptor }
     }

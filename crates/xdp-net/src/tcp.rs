@@ -27,6 +27,7 @@ pub type RssConfig = crate::rss::RssConfig<crate::protocol::Tcp>;
 /// Per-socket bounded buffers and smoltcp's ingress/connection timeout.
 #[derive(Clone, Copy, Debug)]
 pub struct TcpOptions {
+    /// Capacity in bytes of each TCP receive and transmit buffer.
     pub buffer_size: usize,
     /// TCP inactivity timeout and graceful-close budget after drop.
     /// `None` disables the TCP timeout but retains a ten-second drop budget.
@@ -124,6 +125,7 @@ impl TcpListener {
         })
     }
 
+    /// Wait for a connection and replenish its listening slot before returning the stream.
     pub async fn accept(&mut self) -> io::Result<TcpStream> {
         poll_fn(|cx| self.poll_accept(cx)).await
     }
@@ -261,6 +263,7 @@ impl TcpStream {
         Ok(stream)
     }
 
+    /// Query the local IPv4 endpoint while the TCP socket is active.
     pub fn local_addr(&self) -> io::Result<SocketAddrV4> {
         let shared = self.reactor.shared.borrow();
         shared.check()?;
@@ -278,6 +281,7 @@ impl TcpStream {
         Ok(SocketAddrV4::new(address, endpoint.port))
     }
 
+    /// Query the remote IPv4 endpoint while the TCP socket is active.
     pub fn peer_addr(&self) -> io::Result<SocketAddrV4> {
         let shared = self.reactor.shared.borrow();
         shared.check()?;

@@ -30,9 +30,13 @@ pub const MAX_DATAGRAM_SIZE: usize = MAX_PACKET_SIZE - 14 - 20 - 8;
 /// datagrams consume packet slots even though they consume no payload bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct UdpOptions {
+    /// Maximum queued receive datagrams, including empty ones.
     pub rx_packets: usize,
+    /// Maximum queued transmit datagrams, including empty ones.
     pub tx_packets: usize,
+    /// Total payload storage in bytes shared by queued incoming datagrams.
     pub rx_bytes: usize,
+    /// Total payload storage in bytes shared by queued outgoing datagrams.
     pub tx_bytes: usize,
 }
 
@@ -216,6 +220,7 @@ impl UdpSocket {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "UDP socket is closed"))
     }
 
+    /// Return the bound IPv4 address and port while the socket is open.
     pub fn local_addr(&self) -> io::Result<SocketAddrV4> {
         let shared = self.reactor.shared.borrow();
         shared.check()?;
@@ -229,6 +234,7 @@ impl UdpSocket {
         Ok(SocketAddrV4::new(address, endpoint.port))
     }
 
+    /// Return the fixed peer or `NotConnected` if no peer is associated.
     pub fn peer_addr(&self) -> io::Result<SocketAddrV4> {
         self.reactor.shared.borrow().check()?;
         self.handle()?;
@@ -240,29 +246,35 @@ impl UdpSocket {
         })
     }
 
+    /// Wait for local capacity and enqueue one datagram for the fixed peer.
     pub async fn send(&mut self, data: &[u8]) -> io::Result<usize> {
         let peer = self.peer_addr()?;
         self.send_to(data, peer).await
     }
 
+    /// Enqueue one datagram for the fixed peer or return `WouldBlock` if the TX buffer is full.
     pub fn try_send(&mut self, data: &[u8]) -> io::Result<usize> {
         self.try_send_to(data, self.peer_addr()?)
     }
 
+    /// Poll for a local enqueue to the fixed peer, registering a wake when capacity is unavailable.
     pub fn poll_send(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         self.poll_send_to(cx, data, self.peer_addr()?)
     }
 
+    /// Receive one datagram from the fixed peer. Zero bytes means an empty datagram, not EOF.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.peer_addr()?;
         self.recv_from(buffer).await.map(|(length, _)| length)
     }
 
+    /// Try to receive from the fixed peer without waiting. A short buffer consumes the datagram.
     pub fn try_recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.peer_addr()?;
         self.try_recv_from(buffer).map(|(length, _)| length)
     }
 
+    /// Poll for a matching datagram, registering the caller for RX progress when pending.
     pub fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,
@@ -282,6 +294,7 @@ impl UdpSocket {
         poll_fn(|cx| self.poll_send_to(cx, data, peer)).await
     }
 
+    /// Poll for space to enqueue the complete datagram locally, not for delivery to the peer.
     pub fn poll_send_to(
         &mut self,
         cx: &mut Context<'_>,
@@ -350,6 +363,7 @@ impl UdpSocket {
         poll_fn(|cx| self.poll_recv_from(cx, buffer)).await
     }
 
+    /// Poll for a datagram and its metadata, registering a wake if no matching packet is ready.
     pub fn poll_recv_from(
         &mut self,
         cx: &mut Context<'_>,
@@ -369,6 +383,7 @@ impl UdpSocket {
         }
     }
 
+    /// Receive without waiting. Return `WouldBlock` if no match is found within this polling batch.
     pub fn try_recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, UdpMetadata)> {
         let mut shared = self.reactor.shared.borrow_mut();
         shared.check()?;
