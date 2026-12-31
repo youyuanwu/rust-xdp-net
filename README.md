@@ -57,7 +57,9 @@ Each crate guide includes server and client examples:
 | [xdp-net-http](crates/xdp-net-http/README.md) | HTTP clients/servers, connection pooling, axum, optional OpenSSL TLS |
 | [xdp-net-tonic](crates/xdp-net-tonic/README.md) | Worker-local gRPC and optional standard tonic server/channel bridges with OpenSSL support |
 
-Use path dependencies from this checkout; the crates are not published.
+The three libraries are versioned together. For local development, use
+path dependencies from this checkout. The test harness and `xtask` are private.
+
 Native sockets stay on their owning worker's thread. The Tokio runner supplies
 a reactor and LocalSet per queue; bridges support external Tokio tasks.
 
