@@ -1,10 +1,11 @@
 [package]
 name = "xdp-net-tonic"
-version = "0.1.0"
+version = "0.0.1"
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Worker-local gRPC and optional tonic transport adapters for AF_XDP TCP sockets"
-publish = false
 
 [features]
 bridge = ["tonic/transport", "dep:futures-util", "dep:hyper-util", "dep:tokio", "dep:tokio-util", "dep:tower", "dep:tracing"]

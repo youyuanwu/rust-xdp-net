@@ -1,10 +1,11 @@
 [package]
 name = "xdp-net"
-version = "0.1.0"
+version = "0.0.1"
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Bounded, owned packet I/O over AF_XDP"
-publish = false
 
 [features]
 tokio = ["dep:tokio", "tokio/io-util", "tokio/net", "dep:futures-util"]
